@@ -1,6 +1,7 @@
-// v8: Port-0-Light 2-vpmovmskb+vptest+tzcnt scanA, 8W 2-vpermd partition, LFB-matched PF=8,
-//     32B-first+128B XOR/vptest lockstep, 16B SSE2 sk=1..6 relock, 8W AVX2 Myers gather,
-//     hunk-hoisted zero-safeEnd emit + fused nhunks + put_u32_pos/cnt, Cascadelake 16-case PGO.
+// v9: 8-Way AVX2 Aligned Bucketed HT (256KB zero-branch-mispred probe) + 32B-Aligned Power-of-2 Short16 +
+//     Port-0-Light 2-vpmovmskb+vptest+tzcnt scanA + 8W 2-vpermd partition + LFB-matched PF=8 +
+//     32B-first+128B XOR/vptest lockstep + 16B SSE2 sk=1..6 relock + 8W AVX2 Myers gather +
+//     AVX2 check_sync_u16 + hunk-hoisted zero-safeEnd emit + fused nhunks + put_u32_pos/cnt + Cascadelake 16-case PGO.
 #define OPT_EMIT_NOSAFE    1
 #define OPT_REL16          1
 #define SK_MAX             6
@@ -8,6 +9,8 @@
 #define OPT_LS_32FIRST_128 1
 #define OPT_TZCNT_NOBRANCH 1
 #define OPT_MYERS_GATHER   1
+#define OPT_BUCKET8        1
+#define OPT_SHORT32        1
 #include <stdint.h>
 #include <stddef.h>
 #include <immintrin.h>
@@ -139,6 +142,27 @@ static inline int str_eq_lit(const uint8_t *p, size_t len, const char *lit) {
 #define OUT_SLACK    (12 * 1024)
 #define OUT_TOTAL    (OUT_CAP + OUT_SLACK) // 256 KB == sizeof(ht)
 
+#ifdef OPT_SHORT12
+#define SHORT_MAX 12u
+typedef struct {
+  uint64_t lo;
+  uint32_t hi;
+  uint16_t id;
+  uint8_t  len;
+  uint8_t  gen_dup;
+} Short16Slot;
+#elif defined(OPT_SHORT32)
+#define SHORT_MAX 16u
+typedef struct {
+  uint64_t lo;
+  uint64_t hi;
+  uint16_t id;
+  uint8_t  len;
+  uint8_t  gen_dup;
+  uint32_t pad[3];
+} Short16Slot;
+#else
+#define SHORT_MAX 16u
 typedef struct {
   uint64_t lo;
   uint64_t hi;
@@ -147,6 +171,7 @@ typedef struct {
   uint8_t  gen_dup;
   uint32_t pad;
 } Short16Slot;
+#endif
 
 typedef struct {
   uint32_t o, p, dels, ins;
@@ -154,7 +179,7 @@ typedef struct {
 
 static uint32_t    g_A_off[MAX_LINES + 16];
 static uint32_t    g_B_off[MAX_LINES + 16];
-static Short16Slot g_short[SHORT_SIZE];
+static Short16Slot g_short[SHORT_SIZE] __attribute__((aligned(64)));
 static uint64_t    g_compact8_lut[256];
 static uint8_t     g_lut_init = 0;
 static uint8_t     g_short_gen = 1;
@@ -196,7 +221,7 @@ static union {
     uint8_t   out_buf[OUT_TOTAL];    // Phase 4 (Emit): 0..256 KB (100% inside hot ht[]!)
     ChangeRun changes[22536];        // Phase 4 (Emit): 256..616 KB (active ~24KB inside hot A_id[]!)
   } emit;
-} g_arena;
+} g_arena __attribute__((aligned(64)));
 
 #define g_ht        (g_arena.diff.scratch.ht)
 #define g_trace_off (g_arena.diff.scratch.my.trace_off)
@@ -528,6 +553,203 @@ static inline uint32_t hash_le16_avx2(uint64_t lo, uint64_t hi, uint32_t len) {
   return (uint32_t)h;
 }
 
+#ifdef OPT_BUCKET16
+#define HT_BMASK (HT_MASK & ~15u)
+#define HT_MAKE_TAG(h) (((h) & HT_TAG_MASK) | 0x00010000u)
+
+__attribute__((target("avx2,sse4.2,bmi,popcnt"), noinline))
+static void commit_ht_bucket_slow_avx2(
+    const uint8_t *old_base, uint32_t bucket, uint32_t idx, uint32_t tag_hi,
+    uint32_t *next_id_ptr) {
+  uint32_t off = g_A_off[idx], len = g_A_off[idx + 1] - off;
+  const uint8_t *ptr = old_base + off;
+  const __m256i v_zero = _mm256_setzero_si256();
+  const __m256i v_tmask = _mm256_set1_epi32((int)HT_TAG_MASK);
+  const __m256i v_tag = _mm256_set1_epi32((int)tag_hi);
+  for (;;) {
+    __m256i v0 = _mm256_load_si256((const __m256i *)(g_ht + bucket));
+    __m256i v1 = _mm256_load_si256((const __m256i *)(g_ht + bucket + 8));
+    uint32_t zm = (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(v0, v_zero)))
+                | ((uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(v1, v_zero))) << 8);
+    uint32_t tm = (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(v0, v_tmask), v_tag)))
+                | ((uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(v1, v_tmask), v_tag))) << 8);
+    while (tm) {
+      uint32_t lane = (uint32_t)__builtin_ctz(tm);
+      tm &= tm - 1;
+      uint32_t slot = bucket + lane;
+      uint32_t e = g_ht[slot];
+      uint32_t cid = e & HT_ID_MASK;
+      uint32_t rep = (uint32_t)g_lastA1[cid] - 1u;
+      uint32_t rep_off = g_A_off[rep], rep_len = g_A_off[rep + 1] - rep_off;
+      if (rep_len == len && bytes_eq_avx2(old_base + rep_off, ptr, len)) {
+        g_ht[slot] = e | HT_DUP_BIT;
+        g_lastA1[cid] = (uint16_t)(idx + 1);
+        g_A_id[idx] = (uint16_t)cid;
+        return;
+      }
+    }
+    if (zm != 0) {
+      uint32_t slot = bucket + (uint32_t)__builtin_ctz(zm);
+      uint32_t id = (*next_id_ptr)++;
+      g_ht[slot] = tag_hi | id;
+      g_lastA1[id] = (uint16_t)(idx + 1);
+      g_A_id[idx] = (uint16_t)id;
+      return;
+    }
+    bucket = (bucket + 16u) & HT_BMASK;
+  }
+}
+
+__attribute__((target("avx2,sse4.2,bmi,popcnt")))
+static inline void commit_ring_entry_avx2(
+    const uint8_t *old_base, const HtRing *r, uint32_t *next_id_ptr) {
+  commit_ht_bucket_slow_avx2(old_base, r->h & HT_BMASK, r->idx, HT_MAKE_TAG(r->h), next_id_ptr);
+}
+
+__attribute__((target("avx2,sse4.2,bmi,popcnt"), noinline))
+static void intern_short_miss_avx2(
+    const uint8_t *old_base, uint32_t idx, uint32_t off, uint32_t len,
+    uint64_t lo, uint64_t hi, uint32_t h, Short16Slot *ss, uint8_t sgen_hi,
+    uint32_t *next_id_ptr) {
+  const uint8_t *ptr = old_base + off;
+  uint32_t bucket = h & HT_BMASK;
+  uint32_t tag_hi = HT_MAKE_TAG(h);
+  const __m256i v_zero = _mm256_setzero_si256();
+  const __m256i v_tmask = _mm256_set1_epi32((int)HT_TAG_MASK);
+  const __m256i v_tag = _mm256_set1_epi32((int)tag_hi);
+  for (;;) {
+    __m256i v0 = _mm256_load_si256((const __m256i *)(g_ht + bucket));
+    __m256i v1 = _mm256_load_si256((const __m256i *)(g_ht + bucket + 8));
+    uint32_t zm = (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(v0, v_zero)))
+                | ((uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(v1, v_zero))) << 8);
+    uint32_t tm = (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(v0, v_tmask), v_tag)))
+                | ((uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(v1, v_tmask), v_tag))) << 8);
+    while (tm) {
+      uint32_t lane = (uint32_t)__builtin_ctz(tm);
+      tm &= tm - 1;
+      uint32_t slot = bucket + lane;
+      uint32_t e = g_ht[slot];
+      uint32_t cid = e & HT_ID_MASK;
+      uint32_t rep = (uint32_t)g_lastA1[cid] - 1u;
+      uint32_t rep_off = g_A_off[rep], rep_len = g_A_off[rep + 1] - rep_off;
+      if (rep_len == len && bytes_eq_avx2(old_base + rep_off, ptr, len)) {
+        g_ht[slot] = e | HT_DUP_BIT;
+        g_lastA1[cid] = (uint16_t)(idx + 1);
+        g_A_id[idx] = (uint16_t)cid;
+        ss->lo = lo; ss->hi = hi; ss->id = (uint16_t)cid; ss->len = (uint8_t)len; ss->gen_dup = sgen_hi | 1u;
+        return;
+      }
+    }
+    if (zm != 0) {
+      uint32_t slot = bucket + (uint32_t)__builtin_ctz(zm);
+      uint32_t id = (*next_id_ptr)++;
+      g_ht[slot] = tag_hi | id;
+      g_lastA1[id] = (uint16_t)(idx + 1);
+      g_A_id[idx] = (uint16_t)id;
+      ss->lo = lo; ss->hi = hi; ss->id = (uint16_t)id; ss->len = (uint8_t)len; ss->gen_dup = sgen_hi;
+      return;
+    }
+    bucket = (bucket + 16u) & HT_BMASK;
+  }
+}
+#elif defined(OPT_BUCKET8)
+#define HT_BMASK (HT_MASK & ~7u)
+#ifdef OPT_B8_NZTAG
+#define HT_MAKE_TAG(h) (((h) & HT_TAG_MASK) | 0x00010000u)
+#else
+#define HT_MAKE_TAG(h) ((h) & HT_TAG_MASK)
+#endif
+
+__attribute__((target("avx2,sse4.2,bmi,popcnt"), noinline))
+static void commit_ht_bucket_slow_avx2(
+    const uint8_t *old_base, uint32_t bucket, uint32_t idx, uint32_t tag_hi,
+    uint32_t *next_id_ptr) {
+  uint32_t off = g_A_off[idx], len = g_A_off[idx + 1] - off;
+  const uint8_t *ptr = old_base + off;
+  const __m256i v_zero = _mm256_setzero_si256();
+  const __m256i v_tmask = _mm256_set1_epi32((int)HT_TAG_MASK);
+  const __m256i v_tag = _mm256_set1_epi32((int)tag_hi);
+  for (;;) {
+    __m256i v = _mm256_load_si256((const __m256i *)(g_ht + bucket));
+    uint32_t zm = (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(v, v_zero)));
+    uint32_t tm = (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(v, v_tmask), v_tag))) & ~zm;
+    while (tm) {
+      uint32_t lane = (uint32_t)__builtin_ctz(tm);
+      tm &= tm - 1;
+      uint32_t slot = bucket + lane;
+      uint32_t e = g_ht[slot];
+      uint32_t cid = e & HT_ID_MASK;
+      uint32_t rep = (uint32_t)g_lastA1[cid] - 1u;
+      uint32_t rep_off = g_A_off[rep], rep_len = g_A_off[rep + 1] - rep_off;
+      if (rep_len == len && bytes_eq_avx2(old_base + rep_off, ptr, len)) {
+        g_ht[slot] = e | HT_DUP_BIT;
+        g_lastA1[cid] = (uint16_t)(idx + 1);
+        g_A_id[idx] = (uint16_t)cid;
+        return;
+      }
+    }
+    if (zm != 0) {
+      uint32_t slot = bucket + (uint32_t)__builtin_ctz(zm);
+      uint32_t id = (*next_id_ptr)++;
+      g_ht[slot] = tag_hi | id;
+      g_lastA1[id] = (uint16_t)(idx + 1);
+      g_A_id[idx] = (uint16_t)id;
+      return;
+    }
+    bucket = (bucket + 8u) & HT_BMASK;
+  }
+}
+
+__attribute__((target("avx2,sse4.2,bmi,popcnt")))
+static inline void commit_ring_entry_avx2(
+    const uint8_t *old_base, const HtRing *r, uint32_t *next_id_ptr) {
+  commit_ht_bucket_slow_avx2(old_base, r->h & HT_BMASK, r->idx, HT_MAKE_TAG(r->h), next_id_ptr);
+}
+
+__attribute__((target("avx2,sse4.2,bmi,popcnt"), noinline))
+static void intern_short_miss_avx2(
+    const uint8_t *old_base, uint32_t idx, uint32_t off, uint32_t len,
+    uint64_t lo, uint64_t hi, uint32_t h, Short16Slot *ss, uint8_t sgen_hi,
+    uint32_t *next_id_ptr) {
+  const uint8_t *ptr = old_base + off;
+  uint32_t bucket = h & HT_BMASK;
+  uint32_t tag_hi = HT_MAKE_TAG(h);
+  const __m256i v_zero = _mm256_setzero_si256();
+  const __m256i v_tmask = _mm256_set1_epi32((int)HT_TAG_MASK);
+  const __m256i v_tag = _mm256_set1_epi32((int)tag_hi);
+  for (;;) {
+    __m256i v = _mm256_load_si256((const __m256i *)(g_ht + bucket));
+    uint32_t zm = (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(v, v_zero)));
+    uint32_t tm = (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(v, v_tmask), v_tag))) & ~zm;
+    while (tm) {
+      uint32_t lane = (uint32_t)__builtin_ctz(tm);
+      tm &= tm - 1;
+      uint32_t slot = bucket + lane;
+      uint32_t e = g_ht[slot];
+      uint32_t cid = e & HT_ID_MASK;
+      uint32_t rep = (uint32_t)g_lastA1[cid] - 1u;
+      uint32_t rep_off = g_A_off[rep], rep_len = g_A_off[rep + 1] - rep_off;
+      if (rep_len == len && bytes_eq_avx2(old_base + rep_off, ptr, len)) {
+        g_ht[slot] = e | HT_DUP_BIT;
+        g_lastA1[cid] = (uint16_t)(idx + 1);
+        g_A_id[idx] = (uint16_t)cid;
+        ss->lo = lo; ss->hi = hi; ss->id = (uint16_t)cid; ss->len = (uint8_t)len; ss->gen_dup = sgen_hi | 1u;
+        return;
+      }
+    }
+    if (zm != 0) {
+      uint32_t slot = bucket + (uint32_t)__builtin_ctz(zm);
+      uint32_t id = (*next_id_ptr)++;
+      g_ht[slot] = tag_hi | id;
+      g_lastA1[id] = (uint16_t)(idx + 1);
+      g_A_id[idx] = (uint16_t)id;
+      ss->lo = lo; ss->hi = hi; ss->id = (uint16_t)id; ss->len = (uint8_t)len; ss->gen_dup = sgen_hi;
+      return;
+    }
+    bucket = (bucket + 8u) & HT_BMASK;
+  }
+}
+#else
 __attribute__((target("avx2,sse4.2,bmi,popcnt"), noinline))
 static void commit_ht_match_avx2(
     const uint8_t *old_base, uint32_t slot, uint32_t idx, uint32_t off, uint32_t len, uint32_t tag_hi,
@@ -615,6 +837,7 @@ static void intern_short_miss_avx2(
     slot = (slot + 1) & HT_MASK;
   }
 }
+#endif
 
 __attribute__((target("avx2,sse4.2,bmi,popcnt")))
 static inline void push_line_A_avx2(
@@ -622,7 +845,7 @@ static inline void push_line_A_avx2(
     uint32_t idx, uint32_t off, uint32_t len, uint8_t sgen_hi,
     HtRing *ring, uint32_t *rhead_ptr, uint32_t *rcnt_ptr, uint32_t *next_id_ptr) {
   const uint8_t *ptr = old_base + off;
-  if (len <= 16) {
+  if (len <= SHORT_MAX) {
     uint64_t lo, hi;
     load_le16_safe(ptr, len, file_end, &lo, &hi);
     uint32_t h = hash_le16_avx2(lo, hi, len);
@@ -638,7 +861,11 @@ static inline void push_line_A_avx2(
     return;
   }
   uint32_t h = hash_o1_gt16_avx2(ptr, len);
+#if defined(OPT_BUCKET8) || defined(OPT_BUCKET16)
+  __builtin_prefetch(&g_ht[h & HT_BMASK], 1, 3);
+#else
   __builtin_prefetch(&g_ht[h & HT_MASK], 1, 3);
+#endif
   uint32_t rh = *rhead_ptr;
   uint32_t rc = *rcnt_ptr;
   if (__builtin_expect(rc == RING_SIZE, 1)) {
@@ -676,7 +903,7 @@ static const uint8_t *scan_and_intern_A_avx2(
   const __m256i v_qt = _mm256_set1_epi8('"');
   const __m256i v_n  = _mm256_set1_epi8('n');
   const __m256i v_r  = _mm256_set1_epi8('r');
-  const __m256i v_16 = _mm256_set1_epi32(16);
+  const __m256i v_16 = _mm256_set1_epi32((int)SHORT_MAX);
   const __m256i v_01234567 = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
   if (__builtin_expect(!g_lut_init, 0)) init_compact8_lut();
 
@@ -821,11 +1048,11 @@ static const uint8_t *scan_and_intern_A_avx2(
           nl += (uint32_t)__builtin_popcount(ml);
         }
         for (; i < bend; i++) {
-          uint32_t is_s = ((g_A_off[i + 1] - g_A_off[i]) <= 16u);
+          uint32_t is_s = ((g_A_off[i + 1] - g_A_off[i]) <= SHORT_MAX);
           short_idx[ns] = i; ns += is_s;
           long_idx[nl]  = i; nl += (is_s ^ 1u);
         }
-        // 2. Pure Short16 loop (100% L1-hot, 0 length branches!)
+        // 2. Pure Short loop (100% L1-hot, 0 length branches!)
         for (uint32_t j = 0; j < ns; j++) {
           uint32_t idx = short_idx[j];
           uint32_t off = g_A_off[idx], len = g_A_off[idx + 1] - off;
@@ -845,11 +1072,134 @@ static const uint8_t *scan_and_intern_A_avx2(
             intern_short_miss_avx2(str_start, idx, off, len, lo, hi, h, ss, sgen_hi, &next_id);
           }
         }
-        // 3. Pure Long (>16B) Lookahead Prefetch Pipeline (0 Ring overhead, 0 length branches!)
+        // 3. Pure Long Lookahead Prefetch Pipeline
 #ifndef PREFETCH_DIST
 #define PREFETCH_DIST 16u
 #endif
         uint32_t pre = nl < PREFETCH_DIST ? nl : PREFETCH_DIST;
+#ifdef OPT_BUCKET16
+        const __m256i v_zero = _mm256_setzero_si256();
+        const __m256i v_tmask = _mm256_set1_epi32((int)HT_TAG_MASK);
+        for (uint32_t j = 0; j < pre; j++) {
+          uint32_t idx = long_idx[j];
+          uint32_t off = g_A_off[idx], len = g_A_off[idx + 1] - off;
+          uint32_t h = hash_o1_gt16_avx2(str_start + off, len);
+          __builtin_prefetch(&g_ht[h & HT_BMASK], 1, 3);
+          long_h[j] = h;
+        }
+        for (uint32_t j = pre; j < nl; j++) {
+          uint32_t idx_p = long_idx[j];
+          uint32_t off_p = g_A_off[idx_p], len_p = g_A_off[idx_p + 1] - off_p;
+          uint32_t hp = hash_o1_gt16_avx2(str_start + off_p, len_p);
+          __builtin_prefetch(&g_ht[hp & HT_BMASK], 1, 3);
+          long_h[j] = hp;
+
+          uint32_t jc = j - PREFETCH_DIST;
+          uint32_t idx = long_idx[jc];
+          uint32_t h = long_h[jc];
+          uint32_t bucket = h & HT_BMASK, tag_hi = HT_MAKE_TAG(h);
+          __m256i v0 = _mm256_load_si256((const __m256i *)(g_ht + bucket));
+          __m256i v1 = _mm256_load_si256((const __m256i *)(g_ht + bucket + 8));
+          __m256i v_tag = _mm256_set1_epi32((int)tag_hi);
+          __m256i eqt = _mm256_or_si256(
+              _mm256_cmpeq_epi32(_mm256_and_si256(v0, v_tmask), v_tag),
+              _mm256_cmpeq_epi32(_mm256_and_si256(v1, v_tmask), v_tag));
+          uint32_t zm = (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(v0, v_zero)))
+                      | ((uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(v1, v_zero))) << 8);
+          if (__builtin_expect(_mm256_testz_si256(eqt, eqt) && zm != 0, 1)) {
+            uint32_t slot = bucket + (uint32_t)__builtin_ctz(zm);
+            uint32_t id = next_id++;
+            g_ht[slot] = tag_hi | id;
+            g_lastA1[id] = (uint16_t)(idx + 1);
+            g_A_id[idx] = (uint16_t)id;
+          } else {
+            commit_ht_bucket_slow_avx2(str_start, bucket, idx, tag_hi, &next_id);
+          }
+        }
+        for (uint32_t jc = nl - pre; jc < nl; jc++) {
+          uint32_t idx = long_idx[jc];
+          uint32_t h = long_h[jc];
+          uint32_t bucket = h & HT_BMASK, tag_hi = HT_MAKE_TAG(h);
+          __m256i v0 = _mm256_load_si256((const __m256i *)(g_ht + bucket));
+          __m256i v1 = _mm256_load_si256((const __m256i *)(g_ht + bucket + 8));
+          __m256i v_tag = _mm256_set1_epi32((int)tag_hi);
+          __m256i eqt = _mm256_or_si256(
+              _mm256_cmpeq_epi32(_mm256_and_si256(v0, v_tmask), v_tag),
+              _mm256_cmpeq_epi32(_mm256_and_si256(v1, v_tmask), v_tag));
+          uint32_t zm = (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(v0, v_zero)))
+                      | ((uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(v1, v_zero))) << 8);
+          if (__builtin_expect(_mm256_testz_si256(eqt, eqt) && zm != 0, 1)) {
+            uint32_t slot = bucket + (uint32_t)__builtin_ctz(zm);
+            uint32_t id = next_id++;
+            g_ht[slot] = tag_hi | id;
+            g_lastA1[id] = (uint16_t)(idx + 1);
+            g_A_id[idx] = (uint16_t)id;
+          } else {
+            commit_ht_bucket_slow_avx2(str_start, bucket, idx, tag_hi, &next_id);
+          }
+        }
+#elif defined(OPT_BUCKET8)
+        const __m256i v_zero = _mm256_setzero_si256();
+        const __m256i v_tmask = _mm256_set1_epi32((int)HT_TAG_MASK);
+        for (uint32_t j = 0; j < pre; j++) {
+          uint32_t idx = long_idx[j];
+          uint32_t off = g_A_off[idx], len = g_A_off[idx + 1] - off;
+          uint32_t h = hash_o1_gt16_avx2(str_start + off, len);
+          __builtin_prefetch(&g_ht[h & HT_BMASK], 1, 3);
+          long_h[j] = h;
+        }
+        for (uint32_t j = pre; j < nl; j++) {
+          uint32_t idx_p = long_idx[j];
+          uint32_t off_p = g_A_off[idx_p], len_p = g_A_off[idx_p + 1] - off_p;
+          uint32_t hp = hash_o1_gt16_avx2(str_start + off_p, len_p);
+          __builtin_prefetch(&g_ht[hp & HT_BMASK], 1, 3);
+          long_h[j] = hp;
+
+          uint32_t jc = j - PREFETCH_DIST;
+          uint32_t idx = long_idx[jc];
+          uint32_t h = long_h[jc];
+          uint32_t bucket = h & HT_BMASK, tag_hi = HT_MAKE_TAG(h);
+          __m256i v = _mm256_load_si256((const __m256i *)(g_ht + bucket));
+          uint32_t zm = (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(v, v_zero)));
+#ifdef OPT_B8_NZTAG
+          __m256i eqt = _mm256_cmpeq_epi32(_mm256_and_si256(v, v_tmask), _mm256_set1_epi32((int)tag_hi));
+          if (__builtin_expect(_mm256_testz_si256(eqt, eqt) && zm != 0, 1)) {
+#else
+          uint32_t tm = (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(v, v_tmask), _mm256_set1_epi32((int)tag_hi)))) & ~zm;
+          if (__builtin_expect(tm == 0 && zm != 0, 1)) {
+#endif
+            uint32_t slot = bucket + (uint32_t)__builtin_ctz(zm);
+            uint32_t id = next_id++;
+            g_ht[slot] = tag_hi | id;
+            g_lastA1[id] = (uint16_t)(idx + 1);
+            g_A_id[idx] = (uint16_t)id;
+          } else {
+            commit_ht_bucket_slow_avx2(str_start, bucket, idx, tag_hi, &next_id);
+          }
+        }
+        for (uint32_t jc = nl - pre; jc < nl; jc++) {
+          uint32_t idx = long_idx[jc];
+          uint32_t h = long_h[jc];
+          uint32_t bucket = h & HT_BMASK, tag_hi = HT_MAKE_TAG(h);
+          __m256i v = _mm256_load_si256((const __m256i *)(g_ht + bucket));
+          uint32_t zm = (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(v, v_zero)));
+#ifdef OPT_B8_NZTAG
+          __m256i eqt = _mm256_cmpeq_epi32(_mm256_and_si256(v, v_tmask), _mm256_set1_epi32((int)tag_hi));
+          if (__builtin_expect(_mm256_testz_si256(eqt, eqt) && zm != 0, 1)) {
+#else
+          uint32_t tm = (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(v, v_tmask), _mm256_set1_epi32((int)tag_hi)))) & ~zm;
+          if (__builtin_expect(tm == 0 && zm != 0, 1)) {
+#endif
+            uint32_t slot = bucket + (uint32_t)__builtin_ctz(zm);
+            uint32_t id = next_id++;
+            g_ht[slot] = tag_hi | id;
+            g_lastA1[id] = (uint16_t)(idx + 1);
+            g_A_id[idx] = (uint16_t)id;
+          } else {
+            commit_ht_bucket_slow_avx2(str_start, bucket, idx, tag_hi, &next_id);
+          }
+        }
+#else
         for (uint32_t j = 0; j < pre; j++) {
           uint32_t idx = long_idx[j];
           uint32_t off = g_A_off[idx], len = g_A_off[idx + 1] - off;
@@ -857,51 +1207,7 @@ static const uint8_t *scan_and_intern_A_avx2(
           __builtin_prefetch(&g_ht[h & HT_MASK], 1, 3);
           long_h[j] = h;
         }
-        uint32_t j = pre;
-#ifdef OPT_SCANA_UNROLL2
-        for (; j + 1 < nl; j += 2) {
-          uint32_t idx_p0 = long_idx[j], idx_p1 = long_idx[j + 1];
-          uint32_t o0 = g_A_off[idx_p0], l0 = g_A_off[idx_p0 + 1] - o0;
-          uint32_t o1 = g_A_off[idx_p1], l1 = g_A_off[idx_p1 + 1] - o1;
-          const uint8_t *p0 = str_start + o0, *p1 = str_start + o1;
-          uint64_t a0, b0, c0, a1, b1, c1;
-          __builtin_memcpy(&a0, p0, 8); __builtin_memcpy(&b0, p0 + ((l0 >> 1) - 4), 8); __builtin_memcpy(&c0, p0 + l0 - 8, 8);
-          __builtin_memcpy(&a1, p1, 8); __builtin_memcpy(&b1, p1 + ((l1 >> 1) - 4), 8); __builtin_memcpy(&c1, p1 + l1 - 8, 8);
-          uint64_t h0 = _mm_crc32_u64(l0, a0);
-          uint64_t h1 = _mm_crc32_u64(l1, a1);
-          h0 = _mm_crc32_u64(h0, b0);
-          h1 = _mm_crc32_u64(h1, b1);
-          uint32_t hp0 = (uint32_t)_mm_crc32_u64(h0, c0);
-          uint32_t hp1 = (uint32_t)_mm_crc32_u64(h1, c1);
-          __builtin_prefetch(&g_ht[hp0 & HT_MASK], 1, 3);
-          __builtin_prefetch(&g_ht[hp1 & HT_MASK], 1, 3);
-          long_h[j] = hp0; long_h[j + 1] = hp1;
-
-          for (uint32_t u = 0; u < 2; u++) {
-            uint32_t jc = j + u - PREFETCH_DIST;
-            uint32_t idx = long_idx[jc];
-            uint32_t h = long_h[jc];
-            uint32_t slot = h & HT_MASK, tag_hi = h & HT_TAG_MASK;
-            for (;;) {
-              uint32_t e = g_ht[slot];
-              if (__builtin_expect(e == 0, 1)) {
-                uint32_t id = next_id++;
-                g_ht[slot] = tag_hi | id;
-                g_lastA1[id] = (uint16_t)(idx + 1);
-                g_A_id[idx] = (uint16_t)id;
-                break;
-              }
-              if (__builtin_expect((e & HT_TAG_MASK) == tag_hi, 0)) {
-                uint32_t off = g_A_off[idx];
-                commit_ht_match_avx2(str_start, slot, idx, off, g_A_off[idx + 1] - off, tag_hi, &next_id);
-                break;
-              }
-              slot = (slot + 1) & HT_MASK;
-            }
-          }
-        }
-#endif
-        for (; j < nl; j++) {
+        for (uint32_t j = pre; j < nl; j++) {
           uint32_t idx_p = long_idx[j];
           uint32_t off_p = g_A_off[idx_p], len_p = g_A_off[idx_p + 1] - off_p;
           uint32_t hp = hash_o1_gt16_avx2(str_start + off_p, len_p);
@@ -950,6 +1256,7 @@ static const uint8_t *scan_and_intern_A_avx2(
             slot = (slot + 1) & HT_MASK;
           }
         }
+#endif
       }
       interned = n;
     }
@@ -1322,7 +1629,7 @@ static const uint8_t *scan_and_map_B_avx2(
       uint32_t h = 0;
       int short_hit = 0;
       int pred_upd = 0;
-      if (llen <= 16) {
+      if (llen <= SHORT_MAX) {
         uint64_t lo, hi;
         load_le16_safe(line_start, llen, file_end, &lo, &hi);
         h = hash_le16_avx2(lo, hi, llen);
@@ -1336,6 +1643,64 @@ static const uint8_t *scan_and_map_B_avx2(
         h = hash_o1_gt16_avx2(line_start, llen);
       }
       if (!short_hit) {
+#ifdef OPT_BUCKET16
+        uint32_t bucket = h & HT_BMASK;
+        uint32_t tag_hi = HT_MAKE_TAG(h);
+        const __m256i v_zero = _mm256_setzero_si256();
+        const __m256i v_tmask = _mm256_set1_epi32((int)HT_TAG_MASK);
+        const __m256i v_tag = _mm256_set1_epi32((int)tag_hi);
+        for (;;) {
+          __m256i v0 = _mm256_load_si256((const __m256i *)(g_ht + bucket));
+          __m256i v1 = _mm256_load_si256((const __m256i *)(g_ht + bucket + 8));
+          uint32_t zm = (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(v0, v_zero)))
+                      | ((uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(v1, v_zero))) << 8);
+          uint32_t tm = (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(v0, v_tmask), v_tag)))
+                      | ((uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(v1, v_tmask), v_tag))) << 8);
+          while (tm) {
+            uint32_t lane = (uint32_t)__builtin_ctz(tm);
+            tm &= tm - 1;
+            uint32_t e = g_ht[bucket + lane];
+            uint32_t cid = e & HT_ID_MASK;
+            uint32_t rep = (uint32_t)g_lastA1[cid] - 1u;
+            uint32_t rep_off = g_A_off[rep], rep_len = g_A_off[rep + 1] - rep_off;
+            if (rep_len == llen && bytes_eq_avx2(old_base + rep_off, line_start, llen)) {
+              id = (uint16_t)cid;
+              if (!(e & HT_DUP_BIT)) { pred = rep + 1; pred_upd = 1; }
+              goto ht_b_done;
+            }
+          }
+          if (zm != 0) break;
+          bucket = (bucket + 16u) & HT_BMASK;
+        }
+        ht_b_done:;
+#elif defined(OPT_BUCKET8)
+        uint32_t bucket = h & HT_BMASK;
+        uint32_t tag_hi = HT_MAKE_TAG(h);
+        const __m256i v_zero = _mm256_setzero_si256();
+        const __m256i v_tmask = _mm256_set1_epi32((int)HT_TAG_MASK);
+        const __m256i v_tag = _mm256_set1_epi32((int)tag_hi);
+        for (;;) {
+          __m256i v = _mm256_load_si256((const __m256i *)(g_ht + bucket));
+          uint32_t zm = (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(v, v_zero)));
+          uint32_t tm = (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(v, v_tmask), v_tag))) & ~zm;
+          while (tm) {
+            uint32_t lane = (uint32_t)__builtin_ctz(tm);
+            tm &= tm - 1;
+            uint32_t e = g_ht[bucket + lane];
+            uint32_t cid = e & HT_ID_MASK;
+            uint32_t rep = (uint32_t)g_lastA1[cid] - 1u;
+            uint32_t rep_off = g_A_off[rep], rep_len = g_A_off[rep + 1] - rep_off;
+            if (rep_len == llen && bytes_eq_avx2(old_base + rep_off, line_start, llen)) {
+              id = (uint16_t)cid;
+              if (!(e & HT_DUP_BIT)) { pred = rep + 1; pred_upd = 1; }
+              goto ht_b_done;
+            }
+          }
+          if (zm != 0) break;
+          bucket = (bucket + 8u) & HT_BMASK;
+        }
+        ht_b_done:;
+#else
         uint32_t slot = h & HT_MASK;
         uint32_t tag_hi = h & HT_TAG_MASK;
         for (;;) {
@@ -1353,6 +1718,7 @@ static const uint8_t *scan_and_map_B_avx2(
           }
           slot = (slot + 1) & HT_MASK;
         }
+#endif
       }
       g_B_id[m] = id;
       if (id != 0) {
@@ -1427,7 +1793,7 @@ static inline uint32_t snake_long_avx2(const uint16_t *A, const uint16_t *B, uin
   return s;
 }
 
-__attribute__((noinline))
+__attribute__((target("avx2,sse4.2,bmi,popcnt"), noinline))
 static int check_sync_u16(
     const uint16_t *A, const uint16_t *B,
     const uint16_t *lastA1, const uint16_t *lastB1,
