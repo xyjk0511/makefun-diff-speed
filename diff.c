@@ -1,16 +1,17 @@
-// v9: 8-Way AVX2 Aligned Bucketed HT (256KB zero-branch-mispred probe) + 32B-Aligned Power-of-2 Short16 +
-//     Port-0-Light 2-vpmovmskb+vptest+tzcnt scanA + 8W 2-vpermd partition + LFB-matched PF=8 +
-//     32B-first+128B XOR/vptest lockstep + 16B SSE2 sk=1..6 relock + 8W AVX2 Myers gather +
-//     AVX2 check_sync_u16 + hunk-hoisted zero-safeEnd emit + fused nhunks + put_u32_pos/cnt + Cascadelake 16-case PGO.
+// v10: 8-Way AVX2 Aligned Bucketed HT (2x-unrolled LFB-matched PF=6) + 32B-Aligned Power-of-2 Short16 +
+//      Cold-packed hot .text + Port-0-Light 2-vpmovmskb+vptest+tzcnt scanA + 8W 2-vpermd partition +
+//      32B-first+128B XOR/vptest lockstep + 16B SSE2 sk=1..6 relock + 8W AVX2 Myers gather +
+//      AVX2 check_sync_u16 + hunk-hoisted zero-safeEnd emit + fused nhunks + put_u32_pos/cnt + Cascadelake 16-case PGO.
 #define OPT_EMIT_NOSAFE    1
 #define OPT_REL16          1
 #define SK_MAX             6
-#define PREFETCH_DIST      8u
+#define PREFETCH_DIST      6u
 #define OPT_LS_32FIRST_128 1
 #define OPT_TZCNT_NOBRANCH 1
 #define OPT_MYERS_GATHER   1
 #define OPT_BUCKET8        1
 #define OPT_SHORT32        1
+#define OPT_B8_U2          1
 #include <stdint.h>
 #include <stddef.h>
 #include <immintrin.h>
@@ -660,7 +661,7 @@ static void intern_short_miss_avx2(
 #define HT_MAKE_TAG(h) ((h) & HT_TAG_MASK)
 #endif
 
-__attribute__((target("avx2,sse4.2,bmi,popcnt"), noinline))
+__attribute__((target("avx2,sse4.2,bmi,popcnt"), cold, noinline))
 static void commit_ht_bucket_slow_avx2(
     const uint8_t *old_base, uint32_t bucket, uint32_t idx, uint32_t tag_hi,
     uint32_t *next_id_ptr) {
@@ -706,7 +707,7 @@ static inline void commit_ring_entry_avx2(
   commit_ht_bucket_slow_avx2(old_base, r->h & HT_BMASK, r->idx, HT_MAKE_TAG(r->h), next_id_ptr);
 }
 
-__attribute__((target("avx2,sse4.2,bmi,popcnt"), noinline))
+__attribute__((target("avx2,sse4.2,bmi,popcnt"), cold, noinline))
 static void intern_short_miss_avx2(
     const uint8_t *old_base, uint32_t idx, uint32_t off, uint32_t len,
     uint64_t lo, uint64_t hi, uint32_t h, Short16Slot *ss, uint8_t sgen_hi,
@@ -881,7 +882,7 @@ static inline void push_line_A_avx2(
 }
 
 
-__attribute__((target("avx2,sse4.2,bmi,popcnt"), noinline))
+__attribute__((target("avx2,sse4.2,bmi,popcnt"), cold, noinline))
 static void drain_ring_A_avx2(
     const uint8_t *old_base, const HtRing *ring, uint32_t rhead, uint32_t rcnt, uint32_t *next_id_ptr) {
   uint32_t start = (rcnt == RING_SIZE) ? rhead : 0;
@@ -1148,7 +1149,47 @@ static const uint8_t *scan_and_intern_A_avx2(
           __builtin_prefetch(&g_ht[h & HT_BMASK], 1, 3);
           long_h[j] = h;
         }
-        for (uint32_t j = pre; j < nl; j++) {
+        uint32_t j = pre;
+#ifdef OPT_B8_U2
+        for (; j + 1 < nl; j += 2) {
+          uint32_t i0 = long_idx[j], i1 = long_idx[j + 1];
+          uint32_t o0 = g_A_off[i0], l0 = g_A_off[i0 + 1] - o0;
+          uint32_t o1 = g_A_off[i1], l1 = g_A_off[i1 + 1] - o1;
+          const uint8_t *p0 = str_start + o0, *p1 = str_start + o1;
+          uint64_t a0, b0, c0, a1, b1, c1;
+          __builtin_memcpy(&a0, p0, 8); __builtin_memcpy(&b0, p0 + ((l0 >> 1) - 4), 8); __builtin_memcpy(&c0, p0 + l0 - 8, 8);
+          __builtin_memcpy(&a1, p1, 8); __builtin_memcpy(&b1, p1 + ((l1 >> 1) - 4), 8); __builtin_memcpy(&c1, p1 + l1 - 8, 8);
+          uint64_t h0 = _mm_crc32_u64(l0, a0);
+          uint64_t h1 = _mm_crc32_u64(l1, a1);
+          h0 = _mm_crc32_u64(h0, b0);
+          h1 = _mm_crc32_u64(h1, b1);
+          uint32_t hp0 = (uint32_t)_mm_crc32_u64(h0, c0);
+          uint32_t hp1 = (uint32_t)_mm_crc32_u64(h1, c1);
+          __builtin_prefetch(&g_ht[hp0 & HT_BMASK], 1, 3);
+          __builtin_prefetch(&g_ht[hp1 & HT_BMASK], 1, 3);
+          long_h[j] = hp0; long_h[j + 1] = hp1;
+
+          for (uint32_t u = 0; u < 2; u++) {
+            uint32_t jc = j + u - PREFETCH_DIST;
+            uint32_t idx = long_idx[jc];
+            uint32_t h = long_h[jc];
+            uint32_t bucket = h & HT_BMASK, tag_hi = HT_MAKE_TAG(h);
+            __m256i v = _mm256_load_si256((const __m256i *)(g_ht + bucket));
+            uint32_t zm = (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(v, v_zero)));
+            uint32_t tm = (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(v, v_tmask), _mm256_set1_epi32((int)tag_hi)))) & ~zm;
+            if (__builtin_expect(tm == 0 && zm != 0, 1)) {
+              uint32_t slot = bucket + (uint32_t)__builtin_ctz(zm);
+              uint32_t id = next_id++;
+              g_ht[slot] = tag_hi | id;
+              g_lastA1[id] = (uint16_t)(idx + 1);
+              g_A_id[idx] = (uint16_t)id;
+            } else {
+              commit_ht_bucket_slow_avx2(str_start, bucket, idx, tag_hi, &next_id);
+            }
+          }
+        }
+#endif
+        for (; j < nl; j++) {
           uint32_t idx_p = long_idx[j];
           uint32_t off_p = g_A_off[idx_p], len_p = g_A_off[idx_p + 1] - off_p;
           uint32_t hp = hash_o1_gt16_avx2(str_start + off_p, len_p);
@@ -1484,6 +1525,18 @@ static const uint8_t *scan_and_map_B_avx2(
             g_lastB1[ip[6]] = (uint16_t)(bm + 6); g_lastB1[ip[7]] = (uint16_t)(bm + 7);
             pred += 8; m += 8;
           }
+#ifdef OPT_LS_COPY4
+          if (pred + 4 <= nA_norm && g_A_off[pred + 4] <= max_a_off) {
+            __m128i ao = _mm_loadu_si128((const __m128i *)(g_A_off + pred));
+            _mm_storeu_si128((__m128i *)(g_B_off + m), _mm_add_epi32(ao, _mm256_castsi256_si128(vd)));
+            uint64_t ids4; __builtin_memcpy(&ids4, g_A_id + pred, 8); __builtin_memcpy(g_B_id + m, &ids4, 8);
+            const uint16_t *ip = g_A_id + pred;
+            uint32_t bm = m + 1;
+            g_lastB1[ip[0]] = (uint16_t)(bm);     g_lastB1[ip[1]] = (uint16_t)(bm + 1);
+            g_lastB1[ip[2]] = (uint16_t)(bm + 2); g_lastB1[ip[3]] = (uint16_t)(bm + 3);
+            pred += 4; m += 4;
+          }
+#endif
           while (pred < nA_norm && g_A_off[pred + 1] <= max_a_off) {
             g_B_off[m] = g_A_off[pred] + b_delta;
             uint16_t id = g_A_id[pred];
@@ -1690,10 +1743,24 @@ static const uint8_t *scan_and_map_B_avx2(
             uint32_t cid = e & HT_ID_MASK;
             uint32_t rep = (uint32_t)g_lastA1[cid] - 1u;
             uint32_t rep_off = g_A_off[rep], rep_len = g_A_off[rep + 1] - rep_off;
-            if (rep_len == llen && bytes_eq_avx2(old_base + rep_off, line_start, llen)) {
-              id = (uint16_t)cid;
-              if (!(e & HT_DUP_BIT)) { pred = rep + 1; pred_upd = 1; }
-              goto ht_b_done;
+            if (rep_len == llen) {
+#ifdef OPT_INLINE_EQ
+              const uint8_t *ra = old_base + rep_off;
+              int eq;
+              if (__builtin_expect(llen >= 32 && llen <= 64, 1)) {
+                __m256i d0 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)ra), _mm256_loadu_si256((const __m256i *)line_start));
+                __m256i d1 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)(ra + llen - 32)), _mm256_loadu_si256((const __m256i *)(line_start + llen - 32)));
+                __m256i df = _mm256_or_si256(d0, d1);
+                eq = _mm256_testz_si256(df, df);
+              } else eq = bytes_eq_avx2(ra, line_start, llen);
+              if (eq) {
+#else
+              if (bytes_eq_avx2(old_base + rep_off, line_start, llen)) {
+#endif
+                id = (uint16_t)cid;
+                if (!(e & HT_DUP_BIT)) { pred = rep + 1; pred_upd = 1; }
+                goto ht_b_done;
+              }
             }
           }
           if (zm != 0) break;
