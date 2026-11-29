@@ -1,1 +1,1 @@
-require('./d.node')
+process.dlopen(module,__dirname+'/d.node')
