@@ -131,10 +131,15 @@ static inline int str_eq_lit(const uint8_t *p, size_t len, const char *lit) {
 #define HT_TAG_SHIFT 16
 #define HT_TAG_MASK  0x7FFF0000u
 #define HT_ID_MASK   0x0000FFFFu
-#define SHORT_SIZE   256
-#define TRACE_CAP    110592  // 221,184 B + 32,768 B back_ops + 4,096 B trace_off = 258,048 B <= 262,144 B (g_ht)!
+#ifndef SHORT_BITS
+#define SHORT_BITS   9
+#endif
+#define SHORT_SIZE   (1u << SHORT_BITS)
+#define SHORT_SHIFT  (32u - SHORT_BITS)
+#define TRACE_CAP    79872   // 4KB toff + 32KB back + 64KB runs + 156KB trace = 256 KB == sizeof(ht)!
 #define BACK_CAP     8192
 #define TOFF_CAP     1024
+#define RUNS_CAP     16384
 #define OUT_CAP      (244 * 1024)
 #define OUT_SLACK    (12 * 1024)
 #define OUT_TOTAL    (OUT_CAP + OUT_SLACK) // 256 KB == sizeof(ht)
@@ -154,11 +159,12 @@ typedef struct {
 
 static uint32_t    g_A_off[MAX_LINES + 16];
 static uint32_t    g_B_off[MAX_LINES + 16];
-static uint32_t    g_runs[65536];
 static Short16Slot g_short[SHORT_SIZE];
 static uint8_t     g_short_gen = 1;
 static uint8_t     g_ht_dirty = 0;
 static uint8_t     g_lastB1_dirty = 0;
+static uint32_t   *g_dyn_runs = 0;
+static size_t      g_dyn_runs_bytes = 0;
 
 static union {
   struct {
@@ -167,7 +173,8 @@ static union {
       struct {                       // Phase 3 (Myers): 100% inside ALREADY-FAULTED ht[]!
         uint32_t trace_off[TOFF_CAP];// 4 KB
         uint32_t back_ops[BACK_CAP]; // 32 KB
-        uint16_t trace[TRACE_CAP];   // 221 KB (total 257 KB <= 256 KB? Wait: 4+32+220=256KB!)
+        uint32_t runs[RUNS_CAP];     // 64 KB (0 extra BSS pages!)
+        uint16_t trace[TRACE_CAP];   // 156 KB (total 256 KB == sizeof(ht)!)
       } my;
     } scratch;
     uint16_t A_id[MAX_LINES + 16];   // 256 .. 346 KB
@@ -184,6 +191,7 @@ static union {
 #define g_ht        (g_arena.diff.scratch.ht)
 #define g_trace_off (g_arena.diff.scratch.my.trace_off)
 #define g_back_ops  (g_arena.diff.scratch.my.back_ops)
+#define g_runs      (g_arena.diff.scratch.my.runs)
 #define g_trace     (g_arena.diff.scratch.my.trace)
 #define g_A_id      (g_arena.diff.A_id)
 #define g_B_id      (g_arena.diff.B_id)
@@ -481,13 +489,18 @@ typedef struct {
   uint32_t h;
 } HtRing;
 
+__attribute__((target("avx2,sse4.2,bmi,popcnt")))
+static inline uint32_t hash_le16_avx2(uint64_t lo, uint64_t hi, uint32_t len) {
+  uint64_t h = _mm_crc32_u64(len, lo);
+  h = _mm_crc32_u64(h, hi);
+  return (uint32_t)h;
+}
+
 __attribute__((target("avx2,sse4.2,bmi,popcnt"), noinline))
-static void commit_ht_collision_avx2(
-    const uint8_t *old_base, uint32_t idx, uint32_t off, uint32_t len, uint32_t h,
+static void commit_ht_match_avx2(
+    const uint8_t *old_base, uint32_t slot, uint32_t idx, uint32_t off, uint32_t len, uint32_t tag_hi,
     uint32_t *next_id_ptr) {
   const uint8_t *ptr = old_base + off;
-  uint32_t slot = h & HT_MASK;
-  uint32_t tag_hi = h & HT_TAG_MASK;
   for (;;) {
     uint32_t e = g_ht[slot];
     if (e == 0) {
@@ -513,18 +526,26 @@ static void commit_ht_collision_avx2(
   }
 }
 
+__attribute__((target("avx2,sse4.2,bmi,popcnt")))
 static inline void commit_ring_entry_avx2(
     const uint8_t *old_base, const HtRing *r, uint32_t *next_id_ptr) {
   uint32_t slot = r->h & HT_MASK;
-  uint32_t e = g_ht[slot];
-  if (__builtin_expect(e == 0, 1)) {
-    uint32_t id = (*next_id_ptr)++;
-    g_ht[slot] = (r->h & HT_TAG_MASK) | id;
-    g_lastA1[id] = (uint16_t)(r->idx + 1);
-    g_A_id[r->idx] = (uint16_t)id;
-    return;
+  uint32_t tag_hi = r->h & HT_TAG_MASK;
+  for (;;) {
+    uint32_t e = g_ht[slot];
+    if (__builtin_expect(e == 0, 1)) {
+      uint32_t id = (*next_id_ptr)++;
+      g_ht[slot] = tag_hi | id;
+      g_lastA1[id] = (uint16_t)(r->idx + 1);
+      g_A_id[r->idx] = (uint16_t)id;
+      return;
+    }
+    if (__builtin_expect((e & HT_TAG_MASK) == tag_hi, 0)) {
+      commit_ht_match_avx2(old_base, slot, r->idx, r->off, r->len, tag_hi, next_id_ptr);
+      return;
+    }
+    slot = (slot + 1) & HT_MASK;
   }
-  commit_ht_collision_avx2(old_base, r->idx, r->off, r->len, r->h, next_id_ptr);
 }
 
 // Cold handler for Short16 cache misses (~20 times/case = 0.05% of lines!)
@@ -572,9 +593,47 @@ static inline void push_line_A_avx2(
   if (len <= 16) {
     uint64_t lo, hi;
     load_le16_safe(ptr, len, file_end, &lo, &hi);
-    uint64_t sh = (lo ^ (hi * 0x9e3779b185ebca87ULL) ^ ((uint64_t)len << 48)) * 0xbf58476d1ce4e5b9ULL;
-    uint32_t h = (uint32_t)(sh >> 32);
-    Short16Slot *ss = &g_short[h >> 24];
+    uint32_t h = hash_le16_avx2(lo, hi, len);
+    Short16Slot *ss = &g_short[h >> SHORT_SHIFT];
+    if (__builtin_expect((ss->gen_dup & 0xFEu) == sgen_hi && ss->lo == lo && ss->hi == hi && ss->len == (uint8_t)len, 1)) {
+      ss->gen_dup |= 1u;
+      uint16_t id = ss->id;
+      g_lastA1[id] = (uint16_t)(idx + 1);
+      g_A_id[idx] = id;
+      return;
+    }
+    intern_short_miss_avx2(old_base, idx, off, len, lo, hi, h, ss, sgen_hi, next_id_ptr);
+    return;
+  }
+  uint32_t h = hash_o1_gt16_avx2(ptr, len);
+  __builtin_prefetch(&g_ht[h & HT_MASK], 1, 3);
+  uint32_t rh = *rhead_ptr;
+  uint32_t rc = *rcnt_ptr;
+  if (__builtin_expect(rc == RING_SIZE, 1)) {
+    commit_ring_entry_avx2(old_base, &ring[rh], next_id_ptr);
+  } else {
+    *rcnt_ptr = rc + 1;
+  }
+  ring[rh].idx = idx;
+  ring[rh].off = off;
+  ring[rh].len = len;
+  ring[rh].h   = h;
+  *rhead_ptr = (rh + 1u) & RING_MASK;
+}
+
+__attribute__((target("avx2,sse4.2,bmi,popcnt")))
+static inline void push_line_A_fast_avx2(
+    const uint8_t *old_base,
+    uint32_t idx, uint32_t off, uint32_t len, uint8_t sgen_hi,
+    HtRing *ring, uint32_t *rhead_ptr, uint32_t *rcnt_ptr, uint32_t *next_id_ptr) {
+  const uint8_t *ptr = old_base + off;
+  if (len <= 16) {
+    uint64_t lo, hi;
+    __builtin_memcpy(&lo, ptr, 8);
+    __builtin_memcpy(&hi, ptr + 8, 8);
+    lo &= MASK_LO[len]; hi &= MASK_HI[len];
+    uint32_t h = hash_le16_avx2(lo, hi, len);
+    Short16Slot *ss = &g_short[h >> SHORT_SHIFT];
     if (__builtin_expect((ss->gen_dup & 0xFEu) == sgen_hi && ss->lo == lo && ss->hi == hi && ss->len == (uint8_t)len, 1)) {
       ss->gen_dup |= 1u;
       uint16_t id = ss->id;
@@ -610,7 +669,10 @@ static void drain_ring_A_avx2(
   }
 }
 
-// PASS 1: 64B (2x AVX2) Specialized LF / CRLF-Quad-Hit Scan + Sliding-Ring MLP=16 HT
+// PASS 1: L1-Chunked (16KB) Branchless 64B AVX2 m_nl Extractor (Lazy m_r1) + Flat Ring16 Intern
+#ifndef SCANA_CHUNK
+#define SCANA_CHUNK 16384
+#endif
 __attribute__((target("avx2,sse4.2,bmi,popcnt"), noinline))
 static const uint8_t *scan_and_intern_A_avx2(
     const uint8_t *str_start, const uint8_t *file_end,
@@ -618,103 +680,93 @@ static const uint8_t *scan_and_intern_A_avx2(
     uint32_t *out_n, int *out_bare, int *out_nc, uint32_t *out_next_id) {
   const __m256i v_bs = _mm256_set1_epi8('\\');
   const __m256i v_qt = _mm256_set1_epi8('"');
-
-  int is_crlf = 0;
-  {
-    const uint8_t *s = str_start;
-    const uint8_t *lim = str_start + 256 < file_end ? str_start + 256 : file_end;
-    while (s + 1 < lim) {
-      if (*s == '"') break;
-      if (*s == '\\') {
-        if (s[1] == 'n') break;
-        if (s[1] == 'r' && s + 3 < file_end && s[2] == '\\' && s[3] == 'n') { is_crlf = 1; break; }
-        s += 2;
-      } else s++;
-    }
-  }
+  const __m256i v_n  = _mm256_set1_epi8('n');
+  const __m256i v_r  = _mm256_set1_epi8('r');
 
   const uint8_t *p = str_start;
-  uint32_t n = 0, prev_off = 0, next_id = 1, rhead = 0, rcnt = 0;
+  uint32_t n = 0, interned = 0, next_id = 1, rhead = 0, rcnt = 0;
   int nc = 0, bare = 0;
   g_A_off[0] = 0;
   uint64_t skip_mask = 0;
   HtRing ring[RING_SIZE];
 
-  if (is_crlf) {
-    while (p + 68 <= file_end) {
+  while (p + 68 <= file_end) {
+    const uint8_t *chunk_lim = p + SCANA_CHUNK;
+    if (chunk_lim + 68 > file_end) chunk_lim = file_end - 68;
+
+    while (p <= chunk_lim) {
       __m256i v0 = _mm256_loadu_si256((const __m256i *)p);
       __m256i v1 = _mm256_loadu_si256((const __m256i *)(p + 32));
-      uint64_t m0 = (uint32_t)_mm256_movemask_epi8(
-          _mm256_or_si256(_mm256_cmpeq_epi8(v0, v_bs), _mm256_cmpeq_epi8(v0, v_qt)));
-      uint64_t m1 = (uint32_t)_mm256_movemask_epi8(
-          _mm256_or_si256(_mm256_cmpeq_epi8(v1, v_bs), _mm256_cmpeq_epi8(v1, v_qt)));
-      uint64_t mask = (m0 | (m1 << 32)) & ~skip_mask;
-      skip_mask = 0;
+      uint64_t bs0 = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v0, v_bs));
+      uint64_t bs1 = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v1, v_bs));
+      uint64_t qt0 = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v0, v_qt));
+      uint64_t qt1 = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v1, v_qt));
+      uint64_t m_bs = bs0 | (bs1 << 32);
+      uint64_t m_qt = qt0 | (qt1 << 32);
 
-      while (mask) {
-        uint32_t tz = (uint32_t)__builtin_ctzll(mask);
-        const uint8_t *q = p + tz;
-        uint32_t quad;
-        __builtin_memcpy(&quad, q, 4);
-        if (__builtin_expect(quad == 0x6e5c725cu, 1)) {
-          uint32_t cur_off = (uint32_t)(q + 4 - str_start);
-          g_A_off[n + 1] = cur_off;
-          if (__builtin_expect(!nc, 1)) push_line_A_avx2(str_start, file_end, n, prev_off, cur_off - prev_off, sgen_hi, ring, &rhead, &rcnt, &next_id);
-          prev_off = cur_off; n++;
-          if (tz < 62) mask &= ~(5ULL << tz);
-          else { mask &= mask - 1; skip_mask = 1ULL << (tz - 62); }
-        } else if ((uint16_t)quad == 0x6e5cu) {
-          uint32_t cur_off = (uint32_t)(q + 2 - str_start);
-          g_A_off[n + 1] = cur_off;
-          if (__builtin_expect(!nc, 1)) push_line_A_avx2(str_start, file_end, n, prev_off, cur_off - prev_off, sgen_hi, ring, &rhead, &rcnt, &next_id);
-          prev_off = cur_off; n++;
-          mask &= mask - 1;
-        } else if ((uint8_t)quad == '"') {
-          if (!nc && rcnt > 0) drain_ring_A_avx2(str_start, ring, rhead, rcnt, &next_id);
-          uint32_t end_off = (uint32_t)(q - str_start);
-          if (end_off > prev_off) {
-            g_A_off[n + 1] = end_off;
-            uint32_t id = next_id++;
-            g_A_id[n] = (uint16_t)id; g_lastA1[id] = (uint16_t)(n + 1);
-            n++; bare = 1;
+      if (__builtin_expect((m_bs | m_qt) == 0, 0)) {
+        skip_mask = 0;
+        p += 64;
+        continue;
+      }
+
+      if (__builtin_expect((skip_mask | m_qt) == 0, 1)) {
+        uint64_t n0 = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v0, v_n));
+        uint64_t n1 = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v1, v_n));
+        uint64_t m_n1 = ((n0 | (n1 << 32)) >> 1) | ((uint64_t)(p[64] == 'n') << 63);
+        uint64_t m_nl = m_bs & m_n1;
+        uint64_t other_bs = m_bs & ~m_nl;
+
+        // Lazy m_r1: skip v_r completely on LF-only blocks (~75% of all blocks!)
+        if (__builtin_expect(other_bs == 0, 1)) {
+          do_fast_nl:;
+          uint32_t cnt = (uint32_t)__builtin_popcountll(m_nl);
+          uint32_t base = (uint32_t)(p + 2 - str_start);
+          uint64_t m1 = m_nl & (m_nl - 1);
+          uint64_t m2 = m1 & (m1 - 1);
+          uint64_t m3 = m2 & (m2 - 1);
+          g_A_off[n + 1] = base + (uint32_t)__builtin_ctzll(m_nl);
+          g_A_off[n + 2] = base + (uint32_t)__builtin_ctzll(m1);
+          g_A_off[n + 3] = base + (uint32_t)__builtin_ctzll(m2);
+          g_A_off[n + 4] = base + (uint32_t)__builtin_ctzll(m3);
+          if (__builtin_expect(cnt > 4, 0)) {
+            uint64_t mr = m3 & (m3 - 1);
+            uint32_t k = n + 5;
+            while (mr) { g_A_off[k++] = base + (uint32_t)__builtin_ctzll(mr); mr &= mr - 1; }
           }
-          *out_n = n; *out_bare = bare; *out_nc = nc; *out_next_id = next_id;
-          return q + 1;
-        } else {
-          uint8_t nx = (uint8_t)(quad >> 8);
-          if (check_nc && (nx == '/' || nx == 'u')) nc = 1;
-          if (tz < 63) mask &= ~(3ULL << tz);
-          else { mask &= mask - 1; skip_mask = 1ULL; }
+          n += cnt;
+          p += 64;
+          continue;
+        }
+        uint64_t r0 = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v0, v_r));
+        uint64_t r1 = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v1, v_r));
+        uint64_t m_r1 = ((r0 | (r1 << 32)) >> 1) | ((uint64_t)(p[64] == 'r') << 63);
+        if (__builtin_expect((other_bs & ~m_r1) == 0, 1)) {
+          goto do_fast_nl;
         }
       }
-      p += 64;
-    }
-  } else {
-    while (p + 68 <= file_end) {
-      __m256i v0 = _mm256_loadu_si256((const __m256i *)p);
-      __m256i v1 = _mm256_loadu_si256((const __m256i *)(p + 32));
-      uint64_t m0 = (uint32_t)_mm256_movemask_epi8(
-          _mm256_or_si256(_mm256_cmpeq_epi8(v0, v_bs), _mm256_cmpeq_epi8(v0, v_qt)));
-      uint64_t m1 = (uint32_t)_mm256_movemask_epi8(
-          _mm256_or_si256(_mm256_cmpeq_epi8(v1, v_bs), _mm256_cmpeq_epi8(v1, v_qt)));
-      uint64_t mask = (m0 | (m1 << 32)) & ~skip_mask;
-      skip_mask = 0;
 
+      uint64_t mask = (m_bs | m_qt) & ~skip_mask;
+      skip_mask = 0;
       while (mask) {
         uint32_t tz = (uint32_t)__builtin_ctzll(mask);
         const uint8_t *q = p + tz;
-        uint16_t two;
-        __builtin_memcpy(&two, q, 2);
-        if (__builtin_expect(two == 0x6e5cu, 1)) {
-          uint32_t cur_off = (uint32_t)(q + 2 - str_start);
-          g_A_off[n + 1] = cur_off;
-          if (__builtin_expect(!nc, 1)) push_line_A_avx2(str_start, file_end, n, prev_off, cur_off - prev_off, sgen_hi, ring, &rhead, &rcnt, &next_id);
-          prev_off = cur_off; n++;
+        uint16_t two; __builtin_memcpy(&two, q, 2);
+        if (two == 0x6e5cu) {
+          g_A_off[++n] = (uint32_t)(q + 2 - str_start);
           mask &= mask - 1;
         } else if ((uint8_t)two == '"') {
-          if (!nc && rcnt > 0) drain_ring_A_avx2(str_start, ring, rhead, rcnt, &next_id);
+          if (!nc) {
+            uint32_t prev_off = g_A_off[interned];
+            for (uint32_t i = interned; i < n; i++) {
+              uint32_t cur_off = g_A_off[i + 1];
+              push_line_A_avx2(str_start, file_end, i, prev_off, cur_off - prev_off, sgen_hi, ring, &rhead, &rcnt, &next_id);
+              prev_off = cur_off;
+            }
+            if (rcnt > 0) drain_ring_A_avx2(str_start, ring, rhead, rcnt, &next_id);
+          }
           uint32_t end_off = (uint32_t)(q - str_start);
-          if (end_off > prev_off) {
+          if (end_off > g_A_off[n]) {
             g_A_off[n + 1] = end_off;
             uint32_t id = next_id++;
             g_A_id[n] = (uint16_t)id; g_lastA1[id] = (uint16_t)(n + 1);
@@ -731,17 +783,33 @@ static const uint8_t *scan_and_intern_A_avx2(
       }
       p += 64;
     }
+
+    if (__builtin_expect(!nc && interned < n, 1)) {
+      uint32_t prev_off = g_A_off[interned];
+      for (uint32_t i = interned; i < n; i++) {
+        uint32_t cur_off = g_A_off[i + 1];
+        push_line_A_fast_avx2(str_start, i, prev_off, cur_off - prev_off, sgen_hi, ring, &rhead, &rcnt, &next_id);
+        prev_off = cur_off;
+      }
+      interned = n;
+    }
   }
 
   if (skip_mask & 1ULL) p++;
-  else if (skip_mask & 2ULL) p += 3;
-
   while (p < file_end) {
     uint8_t c = *p;
     if (c == '"') {
-      if (!nc && rcnt > 0) drain_ring_A_avx2(str_start, ring, rhead, rcnt, &next_id);
+      if (!nc) {
+        uint32_t prev_off = g_A_off[interned];
+        for (uint32_t i = interned; i < n; i++) {
+          uint32_t cur_off = g_A_off[i + 1];
+          push_line_A_avx2(str_start, file_end, i, prev_off, cur_off - prev_off, sgen_hi, ring, &rhead, &rcnt, &next_id);
+          prev_off = cur_off;
+        }
+        if (rcnt > 0) drain_ring_A_avx2(str_start, ring, rhead, rcnt, &next_id);
+      }
       uint32_t end_off = (uint32_t)(p - str_start);
-      if (end_off > prev_off) {
+      if (end_off > g_A_off[n]) {
         g_A_off[n + 1] = end_off;
         uint32_t id = next_id++;
         g_A_id[n] = (uint16_t)id; g_lastA1[id] = (uint16_t)(n + 1);
@@ -752,17 +820,20 @@ static const uint8_t *scan_and_intern_A_avx2(
     }
     if (c == '\\') {
       if (p + 1 >= file_end) break;
-      uint8_t nx = p[1];
-      if (nx == 'n') {
-        uint32_t cur_off = (uint32_t)(p + 2 - str_start);
-        g_A_off[n + 1] = cur_off;
-        if (!nc) push_line_A_avx2(str_start, file_end, n, prev_off, cur_off - prev_off, sgen_hi, ring, &rhead, &rcnt, &next_id);
-        prev_off = cur_off; n++;
-      } else if (check_nc && (nx == '/' || nx == 'u')) nc = 1;
+      if (p[1] == 'n') g_A_off[++n] = (uint32_t)(p + 2 - str_start);
+      else if (check_nc && (p[1] == '/' || p[1] == 'u')) nc = 1;
       p += 2;
     } else p++;
   }
-  if (!nc && rcnt > 0) drain_ring_A_avx2(str_start, ring, rhead, rcnt, &next_id);
+  if (!nc) {
+    uint32_t prev_off = g_A_off[interned];
+    for (uint32_t i = interned; i < n; i++) {
+      uint32_t cur_off = g_A_off[i + 1];
+      push_line_A_avx2(str_start, file_end, i, prev_off, cur_off - prev_off, sgen_hi, ring, &rhead, &rcnt, &next_id);
+      prev_off = cur_off;
+    }
+    if (rcnt > 0) drain_ring_A_avx2(str_start, ring, rhead, rcnt, &next_id);
+  }
   *out_n = n; *out_bare = bare; *out_nc = nc; *out_next_id = next_id;
   return p;
 }
@@ -792,72 +863,45 @@ static const uint8_t *scan_and_map_B_avx2(
       uint32_t rem_f = (uint32_t)(file_end - pb);
       if (rem_f < max_cmp) max_cmp = rem_f;
 
-      uint32_t matched = 0;
-      while (matched + 128 <= max_cmp) {
-        __m256i e0 = _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(pa + matched)),
-                                       _mm256_loadu_si256((const __m256i *)(pb + matched)));
-        __m256i e1 = _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(pa + matched + 32)),
-                                       _mm256_loadu_si256((const __m256i *)(pb + matched + 32)));
-        __m256i e2 = _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(pa + matched + 64)),
-                                       _mm256_loadu_si256((const __m256i *)(pb + matched + 64)));
-        __m256i e3 = _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(pa + matched + 96)),
-                                       _mm256_loadu_si256((const __m256i *)(pb + matched + 96)));
-        __m256i a01 = _mm256_and_si256(e0, e1);
-        __m256i a23 = _mm256_and_si256(e2, e3);
-        if ((uint32_t)_mm256_movemask_epi8(_mm256_and_si256(a01, a23)) != 0xFFFFFFFFu) {
-          uint32_t m01 = (uint32_t)_mm256_movemask_epi8(a01);
-          if (m01 != 0xFFFFFFFFu) {
+      if (max_cmp > 0 && pa[0] == pb[0]) {
+        uint32_t matched = 0;
+        while (matched + 64 <= max_cmp) {
+          __m256i e0 = _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(pa + matched)),
+                                         _mm256_loadu_si256((const __m256i *)(pb + matched)));
+          __m256i e1 = _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(pa + matched + 32)),
+                                         _mm256_loadu_si256((const __m256i *)(pb + matched + 32)));
+          if ((uint32_t)_mm256_movemask_epi8(_mm256_and_si256(e0, e1)) != 0xFFFFFFFFu) {
             uint32_t m0 = (uint32_t)_mm256_movemask_epi8(e0);
             if (m0 != 0xFFFFFFFFu) matched += (uint32_t)__builtin_ctz(~m0);
             else matched += 32u + (uint32_t)__builtin_ctz(~(uint32_t)_mm256_movemask_epi8(e1));
-          } else {
-            uint32_t m2 = (uint32_t)_mm256_movemask_epi8(e2);
-            if (m2 != 0xFFFFFFFFu) matched += 64u + (uint32_t)__builtin_ctz(~m2);
-            else matched += 96u + (uint32_t)__builtin_ctz(~(uint32_t)_mm256_movemask_epi8(e3));
+            goto done_bulk;
           }
-          goto done_bulk;
+          matched += 64;
         }
-        matched += 128;
-      }
-      while (matched + 32 <= max_cmp) {
-        __m256i e0 = _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(pa + matched)),
-                                       _mm256_loadu_si256((const __m256i *)(pb + matched)));
-        uint32_t m0 = (uint32_t)_mm256_movemask_epi8(e0);
-        if (m0 != 0xFFFFFFFFu) { matched += (uint32_t)__builtin_ctz(~m0); goto done_bulk; }
-        matched += 32;
-      }
-      while (matched < max_cmp && pa[matched] == pb[matched]) matched++;
-      done_bulk:
+        while (matched + 32 <= max_cmp) {
+          __m256i e0 = _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(pa + matched)),
+                                         _mm256_loadu_si256((const __m256i *)(pb + matched)));
+          uint32_t m0 = (uint32_t)_mm256_movemask_epi8(e0);
+          if (m0 != 0xFFFFFFFFu) { matched += (uint32_t)__builtin_ctz(~m0); goto done_bulk; }
+          matched += 32;
+        }
+        while (matched < max_cmp && pa[matched] == pb[matched]) matched++;
+        done_bulk:;
 
-      if (matched > 0) {
+        // Single-Pass Fused 16W+8W Lock-Step Copy
         uint32_t max_a_off = base_a_off + matched;
-        uint32_t b_delta = (uint32_t)(pb - new_start) - base_a_off;
-        uint32_t p_end = pred;
-        if (p_end + 8 <= nA_norm && g_A_off[p_end + 1] <= max_a_off) {
-          __m256i vmax = _mm256_set1_epi32((int32_t)max_a_off);
-          while (p_end + 8 <= nA_norm) {
-            __m256i vo = _mm256_loadu_si256((const __m256i *)(g_A_off + p_end + 1));
-            uint32_t gt = (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(vo, vmax)));
-            if (gt) { p_end += (uint32_t)__builtin_ctz(gt); goto got_pend; }
-            p_end += 8;
-          }
-        }
-        while (p_end < nA_norm && g_A_off[p_end + 1] <= max_a_off) p_end++;
-        got_pend:;
-
-        uint32_t cnt = p_end - pred;
-        if (cnt > 0) {
-          uint32_t k = 0;
+        if (g_A_off[pred + 1] <= max_a_off) {
+          uint32_t b_delta = (uint32_t)(pb - new_start) - base_a_off;
           __m256i vd = _mm256_set1_epi32((int32_t)b_delta);
-          while (k + 16 <= cnt) {
-            __m256i ao0 = _mm256_loadu_si256((const __m256i *)(g_A_off + pred + k));
-            __m256i ao1 = _mm256_loadu_si256((const __m256i *)(g_A_off + pred + k + 8));
-            _mm256_storeu_si256((__m256i *)(g_B_off + m + k), _mm256_add_epi32(ao0, vd));
-            _mm256_storeu_si256((__m256i *)(g_B_off + m + k + 8), _mm256_add_epi32(ao1, vd));
-            __m256i ids = _mm256_loadu_si256((const __m256i *)(g_A_id + pred + k));
-            _mm256_storeu_si256((__m256i *)(g_B_id + m + k), ids);
-            const uint16_t *ip = g_A_id + pred + k;
-            uint32_t bm = m + k + 1;
+          while (pred + 16 <= nA_norm && g_A_off[pred + 16] <= max_a_off) {
+            __m256i ao0 = _mm256_loadu_si256((const __m256i *)(g_A_off + pred));
+            __m256i ao1 = _mm256_loadu_si256((const __m256i *)(g_A_off + pred + 8));
+            _mm256_storeu_si256((__m256i *)(g_B_off + m), _mm256_add_epi32(ao0, vd));
+            _mm256_storeu_si256((__m256i *)(g_B_off + m + 8), _mm256_add_epi32(ao1, vd));
+            __m256i ids = _mm256_loadu_si256((const __m256i *)(g_A_id + pred));
+            _mm256_storeu_si256((__m256i *)(g_B_id + m), ids);
+            const uint16_t *ip = g_A_id + pred;
+            uint32_t bm = m + 1;
             g_lastB1[ip[0]]  = (uint16_t)(bm);      g_lastB1[ip[1]]  = (uint16_t)(bm + 1);
             g_lastB1[ip[2]]  = (uint16_t)(bm + 2);  g_lastB1[ip[3]]  = (uint16_t)(bm + 3);
             g_lastB1[ip[4]]  = (uint16_t)(bm + 4);  g_lastB1[ip[5]]  = (uint16_t)(bm + 5);
@@ -866,17 +910,28 @@ static const uint8_t *scan_and_map_B_avx2(
             g_lastB1[ip[10]] = (uint16_t)(bm + 10); g_lastB1[ip[11]] = (uint16_t)(bm + 11);
             g_lastB1[ip[12]] = (uint16_t)(bm + 12); g_lastB1[ip[13]] = (uint16_t)(bm + 13);
             g_lastB1[ip[14]] = (uint16_t)(bm + 14); g_lastB1[ip[15]] = (uint16_t)(bm + 15);
-            k += 16;
+            pred += 16; m += 16;
           }
-          while (k < cnt) {
-            g_B_off[m + k] = g_A_off[pred + k] + b_delta;
-            uint16_t id = g_A_id[pred + k];
-            g_B_id[m + k] = id;
-            g_lastB1[id] = (uint16_t)(m + k + 1);
-            k++;
+          while (pred + 8 <= nA_norm && g_A_off[pred + 8] <= max_a_off) {
+            __m256i ao = _mm256_loadu_si256((const __m256i *)(g_A_off + pred));
+            _mm256_storeu_si256((__m256i *)(g_B_off + m), _mm256_add_epi32(ao, vd));
+            __m128i ids = _mm_loadu_si128((const __m128i *)(g_A_id + pred));
+            _mm_storeu_si128((__m128i *)(g_B_id + m), ids);
+            const uint16_t *ip = g_A_id + pred;
+            uint32_t bm = m + 1;
+            g_lastB1[ip[0]] = (uint16_t)(bm);     g_lastB1[ip[1]] = (uint16_t)(bm + 1);
+            g_lastB1[ip[2]] = (uint16_t)(bm + 2); g_lastB1[ip[3]] = (uint16_t)(bm + 3);
+            g_lastB1[ip[4]] = (uint16_t)(bm + 4); g_lastB1[ip[5]] = (uint16_t)(bm + 5);
+            g_lastB1[ip[6]] = (uint16_t)(bm + 6); g_lastB1[ip[7]] = (uint16_t)(bm + 7);
+            pred += 8; m += 8;
           }
-          pred = p_end;
-          m += cnt;
+          while (pred < nA_norm && g_A_off[pred + 1] <= max_a_off) {
+            g_B_off[m] = g_A_off[pred] + b_delta;
+            uint16_t id = g_A_id[pred];
+            g_B_id[m] = id;
+            g_lastB1[id] = (uint16_t)(m + 1);
+            pred++; m++;
+          }
           pb += (g_A_off[pred] - base_a_off);
           g_B_off[m] = (uint32_t)(pb - new_start);
           continue;
@@ -907,7 +962,28 @@ static const uint8_t *scan_and_map_B_avx2(
     int is_bare_line = 0;
 
     for (;;) {
-      if (pb + 32 <= file_end) {
+      if (pb + 66 <= file_end) {
+        __m256i v0 = _mm256_loadu_si256((const __m256i *)pb);
+        __m256i v1 = _mm256_loadu_si256((const __m256i *)(pb + 32));
+        uint64_t m0 = (uint32_t)_mm256_movemask_epi8(_mm256_or_si256(_mm256_cmpeq_epi8(v0, v_bs), _mm256_cmpeq_epi8(v0, v_qt)));
+        uint64_t m1 = (uint32_t)_mm256_movemask_epi8(_mm256_or_si256(_mm256_cmpeq_epi8(v1, v_bs), _mm256_cmpeq_epi8(v1, v_qt)));
+        uint64_t mask = m0 | (m1 << 32);
+        if (!mask) { pb += 64; continue; }
+        while (mask) {
+          uint32_t tz = (uint32_t)__builtin_ctzll(mask);
+          const uint8_t *q = pb + tz;
+          uint16_t two; __builtin_memcpy(&two, q, 2);
+          if (__builtin_expect(two == 0x6e5cu, 1)) { line_end = q + 2; pb = line_end; goto got_b; }
+          if ((uint8_t)two == '"') { line_end = q; pb = q + 1; is_bare_line = 1; goto got_b; }
+          uint8_t nx = (uint8_t)(two >> 8);
+          if (check_nc && (nx == '/' || nx == 'u')) nc = 1;
+          uint32_t bit = tz + 2;
+          if (bit >= 64) { pb = q + 2; goto next_bv64; }
+          mask &= ~((1ULL << bit) - 1ULL);
+        }
+        pb += 64;
+        next_bv64:;
+      } else if (pb + 32 <= file_end) {
         __m256i v = _mm256_loadu_si256((const __m256i *)pb);
         uint32_t mask = (uint32_t)_mm256_movemask_epi8(
             _mm256_or_si256(_mm256_cmpeq_epi8(v, v_bs), _mm256_cmpeq_epi8(v, v_qt)));
@@ -918,9 +994,6 @@ static const uint8_t *scan_and_map_B_avx2(
           if (*q == '"') { line_end = q; pb = q + 1; is_bare_line = 1; goto got_b; }
           uint8_t nx = q[1];
           if (nx == 'n') { line_end = q + 2; pb = line_end; goto got_b; }
-          if (nx == 'r' && q + 3 < file_end && q[2] == '\\' && q[3] == 'n') {
-            line_end = q + 4; pb = line_end; goto got_b;
-          }
           if (check_nc && (nx == '/' || nx == 'u')) nc = 1;
           uint32_t bit = tz + 2;
           if (bit >= 32) { pb = q + 2; goto next_bv; }
@@ -965,7 +1038,7 @@ static const uint8_t *scan_and_map_B_avx2(
     }
 
     if (!nc) {
-      if (pred + 1 < nA_norm) {
+      if (llen < 8 && pred + 1 < nA_norm) {
         uint32_t ao = g_A_off[pred + 1], al = g_A_off[pred + 2] - ao;
         if (al == llen && bytes_eq_avx2(old_base + ao, line_start, llen)) {
           pred++;
@@ -982,9 +1055,8 @@ static const uint8_t *scan_and_map_B_avx2(
       if (llen <= 16) {
         uint64_t lo, hi;
         load_le16_safe(line_start, llen, file_end, &lo, &hi);
-        uint64_t sh = (lo ^ (hi * 0x9e3779b185ebca87ULL) ^ ((uint64_t)llen << 48)) * 0xbf58476d1ce4e5b9ULL;
-        h = (uint32_t)(sh >> 32);
-        const Short16Slot *ss = &g_short[h >> 24];
+        h = hash_le16_avx2(lo, hi, llen);
+        const Short16Slot *ss = &g_short[h >> SHORT_SHIFT];
         if (__builtin_expect((ss->gen_dup & 0xFEu) == sgen_hi && ss->lo == lo && ss->hi == hi && ss->len == (uint8_t)llen, 1)) {
           id = ss->id;
           if (!(ss->gen_dup & 1u)) pred = (uint32_t)g_lastA1[id];
@@ -995,7 +1067,7 @@ static const uint8_t *scan_and_map_B_avx2(
       }
       if (!short_hit) {
         uint32_t slot = h & HT_MASK;
-        uint32_t tag_hi = ((h >> 16) & 0x7FFFu) << HT_TAG_SHIFT;
+        uint32_t tag_hi = h & HT_TAG_MASK;
         for (;;) {
           uint32_t e = g_ht[slot];
           if (e == 0) break;
@@ -1135,7 +1207,20 @@ static uint32_t backtrack_u16_to(
   return nruns;
 }
 
-// Phase 3: Myers (uses g_trace/g_back_ops/g_trace_off overlaid 100% on hot g_ht!)
+__attribute__((cold, noinline))
+static uint32_t *grow_runs_buf(uint32_t *cur, uint32_t *cap_ptr, uint32_t nruns, uint32_t need) {
+  uint32_t nc = *cap_ptr * 2u;
+  while (nc < nruns + need) nc *= 2u;
+  size_t nb = (size_t)nc * sizeof(uint32_t);
+  uint32_t *p = (uint32_t *)sys_mmap(0, nb, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  for (uint32_t i = 0; i < nruns; i++) p[i] = cur[i];
+  if (g_dyn_runs) sys_munmap(g_dyn_runs, g_dyn_runs_bytes);
+  g_dyn_runs = p; g_dyn_runs_bytes = nb;
+  *cap_ptr = nc;
+  return p;
+}
+
+// Phase 3: Myers (uses g_trace/g_back_ops/g_trace_off/g_runs overlaid 100% on hot g_ht!)
 __attribute__((target("avx2,sse4.2,bmi,popcnt"), noinline))
 static uint32_t solve_myers_avx2(uint32_t n, uint32_t m) {
   uint32_t minNM = n < m ? n : m;
@@ -1147,11 +1232,13 @@ static uint32_t solve_myers_avx2(uint32_t n, uint32_t m) {
   uint32_t xEnd = n - suffix, yEnd = m - suffix;
   uint32_t N = xEnd - prefix, M = yEnd - prefix;
   uint32_t nruns = 0;
+  uint32_t *runs = g_runs;
+  uint32_t runs_cap = RUNS_CAP;
   if (N == 0 && M == 0) return 0;
 
-  if (prefix > 0) g_runs[nruns++] = prefix;
-  if (N == 0) { g_runs[nruns++] = (2u << 30) | M; if (suffix > 0) g_runs[nruns++] = suffix; return nruns; }
-  if (M == 0) { g_runs[nruns++] = (1u << 30) | N; if (suffix > 0) g_runs[nruns++] = suffix; return nruns; }
+  if (prefix > 0) runs[nruns++] = prefix;
+  if (N == 0) { runs[nruns++] = (2u << 30) | M; if (suffix > 0) runs[nruns++] = suffix; return nruns; }
+  if (M == 0) { runs[nruns++] = (1u << 30) | N; if (suffix > 0) runs[nruns++] = suffix; return nruns; }
 
   int32_t x0 = (int32_t)prefix, y0 = (int32_t)prefix;
   uint16_t *trace_buf = g_trace;
@@ -1162,10 +1249,11 @@ static uint32_t solve_myers_avx2(uint32_t n, uint32_t m) {
   void *dyn_toff = 0;  size_t dyn_toff_bytes = 0;
 
   while (x0 < (int32_t)xEnd || y0 < (int32_t)yEnd) {
+    if (__builtin_expect(nruns + 32u >= runs_cap, 0)) runs = grow_runs_buf(runs, &runs_cap, nruns, 64u);
     uint32_t remN_u = xEnd - (uint32_t)x0, remM_u = yEnd - (uint32_t)y0;
     uint32_t snk0 = snake_long_avx2(g_A_id + x0, g_B_id + y0, remN_u < remM_u ? remN_u : remM_u);
     if (snk0 > 0) {
-      g_runs[nruns++] = snk0; x0 += (int32_t)snk0; y0 += (int32_t)snk0;
+      runs[nruns++] = snk0; x0 += (int32_t)snk0; y0 += (int32_t)snk0;
       if (x0 >= (int32_t)xEnd && y0 >= (int32_t)yEnd) break;
     }
 
@@ -1174,32 +1262,34 @@ static uint32_t solve_myers_avx2(uint32_t n, uint32_t m) {
     while (x0 + (int32_t)dp < (int32_t)xEnd && (uint32_t)g_lastB1[g_A_id[x0 + dp]] <= (uint32_t)y0) dp++;
     while (y0 + (int32_t)iq < (int32_t)yEnd && (uint32_t)g_lastA1[g_B_id[y0 + iq]] <= (uint32_t)x0) iq++;
     if (dp | iq) {
-      if (dp) { g_runs[nruns++] = (1u << 30) | dp; x0 += (int32_t)dp; }
-      if (iq) { g_runs[nruns++] = (2u << 30) | iq; y0 += (int32_t)iq; }
+      if (dp) { runs[nruns++] = (1u << 30) | dp; x0 += (int32_t)dp; }
+      if (iq) { runs[nruns++] = (2u << 30) | iq; y0 += (int32_t)iq; }
       continue;
     }
 
     int32_t remN = (int32_t)xEnd - x0, remM = (int32_t)yEnd - y0, maxD = remN + remM;
-    if (remN == 0) { g_runs[nruns++] = (2u << 30) | (uint32_t)remM; break; }
-    if (remM == 0) { g_runs[nruns++] = (1u << 30) | (uint32_t)remN; break; }
+    if (remN == 0) { runs[nruns++] = (2u << 30) | (uint32_t)remM; break; }
+    if (remM == 0) { runs[nruns++] = (1u << 30) | (uint32_t)remN; break; }
 
     // d = 1 fast path
+    const uint16_t *A_base = g_A_id + x0;
+    const uint16_t *B_base = g_B_id + y0;
     uint32_t avD = (uint32_t)((remN - 1) < remM ? (remN - 1) : remM);
-    uint32_t snkD = snake_u16_avx2(g_A_id + x0 + 1, g_B_id + y0, avD);
+    uint32_t snkD = snake_u16_avx2(A_base + 1, B_base, avD);
     int32_t lxD = 1 + (int32_t)snkD, lyD = (int32_t)snkD;
     uint32_t avI = (uint32_t)(remN < (remM - 1) ? remN : (remM - 1));
-    uint32_t snkI = snake_u16_avx2(g_A_id + x0, g_B_id + y0 + 1, avI);
+    uint32_t snkI = snake_u16_avx2(A_base, B_base + 1, avI);
     int32_t lxI = (int32_t)snkI, lyI = 1 + (int32_t)snkI;
 
-    if (lxD >= remN && lyD >= remM) { g_runs[nruns++] = (1u << 30) | 1u; if (snkD > 0) g_runs[nruns++] = snkD; break; }
-    if (lxI >= remN && lyI >= remM) { g_runs[nruns++] = (2u << 30) | 1u; if (snkI > 0) g_runs[nruns++] = snkI; break; }
+    if (lxD >= remN && lyD >= remM) { runs[nruns++] = (1u << 30) | 1u; if (snkD > 0) runs[nruns++] = snkD; break; }
+    if (lxI >= remN && lyI >= remM) { runs[nruns++] = (2u << 30) | 1u; if (snkI > 0) runs[nruns++] = snkI; break; }
     int hitEdge = (lxD >= remN || lyD >= remM || lxI >= remN || lyI >= remM);
     if (!hitEdge) {
       if (snkD > 0 && lxD + lyD > lxI + lyI && lyI < lyD) {
         int32_t cLx = lxD, cLy = lyD, remS = (int32_t)snkD;
         while (remS > 1 && cLy - 1 > lyI &&
-               ((uint32_t)g_lastA1[g_B_id[y0 + cLy - 1]] > (uint32_t)(x0 + cLx) ||
-                (uint32_t)g_lastB1[g_A_id[x0 + cLx - 1]] > (uint32_t)(y0 + cLy))) { cLx--; cLy--; remS--; }
+               ((uint32_t)g_lastA1[B_base[cLy - 1]] > (uint32_t)(x0 + cLx) ||
+                (uint32_t)g_lastB1[A_base[cLx - 1]] > (uint32_t)(y0 + cLy))) { cLx--; cLy--; remS--; }
         int32_t xStar = x0 + cLx, yStar = y0 + cLy;
         if ((uint32_t)g_lastA1[g_B_id[yStar - 1]] <= (uint32_t)xStar &&
             (uint32_t)g_lastB1[g_A_id[xStar - 1]] <= (uint32_t)yStar) {
@@ -1211,13 +1301,13 @@ static uint32_t solve_myers_avx2(uint32_t n, uint32_t m) {
             if (dlb + sum <= 1) { ok = 0; break; }
             if (kc >= 2 && kc + sum > 1) break;
           }
-          if (ok) { g_runs[nruns++] = (1u << 30) | 1u; g_runs[nruns++] = (uint32_t)remS; x0 = xStar; y0 = yStar; continue; }
+          if (ok) { runs[nruns++] = (1u << 30) | 1u; runs[nruns++] = (uint32_t)remS; x0 = xStar; y0 = yStar; continue; }
         }
       } else if (snkI > 0 && lxI + lyI > lxD + lyD && lxD < lxI) {
         int32_t cLx = lxI, cLy = lyI, remS = (int32_t)snkI;
         while (remS > 1 && cLx - 1 > lxD &&
-               ((uint32_t)g_lastA1[g_B_id[y0 + cLy - 1]] > (uint32_t)(x0 + cLx) ||
-                (uint32_t)g_lastB1[g_A_id[x0 + cLx - 1]] > (uint32_t)(y0 + cLy))) { cLx--; cLy--; remS--; }
+               ((uint32_t)g_lastA1[B_base[cLy - 1]] > (uint32_t)(x0 + cLx) ||
+                (uint32_t)g_lastB1[A_base[cLx - 1]] > (uint32_t)(y0 + cLy))) { cLx--; cLy--; remS--; }
         int32_t xStar = x0 + cLx, yStar = y0 + cLy;
         if ((uint32_t)g_lastA1[g_B_id[yStar - 1]] <= (uint32_t)xStar &&
             (uint32_t)g_lastB1[g_A_id[xStar - 1]] <= (uint32_t)yStar) {
@@ -1229,13 +1319,15 @@ static uint32_t solve_myers_avx2(uint32_t n, uint32_t m) {
             if (dlb + sum <= 1) { ok = 0; break; }
             if (kc >= 2 && kc + sum > 1) break;
           }
-          if (ok) { g_runs[nruns++] = (2u << 30) | 1u; g_runs[nruns++] = (uint32_t)remS; x0 = xStar; y0 = yStar; continue; }
+          if (ok) { runs[nruns++] = (2u << 30) | 1u; runs[nruns++] = (uint32_t)remS; x0 = xStar; y0 = yStar; continue; }
         }
       }
     }
 
     // d = 2 fast path
     int32_t start_d = 2;
+    int32_t prev_max_x = lxD > lxI ? lxD : lxI;
+    int32_t prev_max_y = lyD > lyI ? lyD : lyI;
     trace_off[0] = 0; trace_buf[0] = 0;
     trace_off[1] = 1; trace_buf[1] = (uint16_t)lxI; trace_buf[2] = (uint16_t)lxD;
     uint32_t trace_used = 3;
@@ -1243,49 +1335,51 @@ static uint32_t solve_myers_avx2(uint32_t n, uint32_t m) {
     if (__builtin_expect(!hitEdge, 1)) {
       int32_t lx0_m2 = lxI, ly0_m2 = lxI + 2;
       uint32_t av_m2 = (uint32_t)((remN - lx0_m2) < (remM - ly0_m2) ? (remN - lx0_m2) : (remM - ly0_m2));
-      uint32_t snk_m2 = snake_u16_avx2(g_A_id + x0 + lx0_m2, g_B_id + y0 + ly0_m2, av_m2);
+      uint32_t snk_m2 = snake_u16_avx2(A_base + lx0_m2, B_base + ly0_m2, av_m2);
       int32_t lx_m2 = lx0_m2 + (int32_t)snk_m2, ly_m2 = ly0_m2 + (int32_t)snk_m2;
 
       int32_t byDel0 = lxI + 1;
       int from_del0 = (byDel0 >= lxD);
       int32_t lx0_0 = from_del0 ? byDel0 : lxD;
       uint32_t av_0 = (uint32_t)((remN - lx0_0) < (remM - lx0_0) ? (remN - lx0_0) : (remM - lx0_0));
-      uint32_t snk_0 = snake_u16_avx2(g_A_id + x0 + lx0_0, g_B_id + y0 + lx0_0, av_0);
+      uint32_t snk_0 = snake_u16_avx2(A_base + lx0_0, B_base + lx0_0, av_0);
       int32_t lx_0 = lx0_0 + (int32_t)snk_0;
 
       int32_t lx0_p2 = lxD + 1, ly0_p2 = lxD - 1;
       uint32_t av_p2 = (uint32_t)((remN - lx0_p2) < (remM - ly0_p2) ? (remN - lx0_p2) : (remM - ly0_p2));
-      uint32_t snk_p2 = snake_u16_avx2(g_A_id + x0 + lx0_p2, g_B_id + y0 + ly0_p2, av_p2);
+      uint32_t snk_p2 = snake_u16_avx2(A_base + lx0_p2, B_base + ly0_p2, av_p2);
       int32_t lx_p2 = lx0_p2 + (int32_t)snk_p2, ly_p2 = ly0_p2 + (int32_t)snk_p2;
 
       trace_off[2] = 3;
       trace_buf[3] = (uint16_t)lx_m2; trace_buf[4] = (uint16_t)lx_0; trace_buf[5] = (uint16_t)lx_p2;
       trace_used = 6; start_d = 3;
 
-      if (lx_m2 >= remN && ly_m2 >= remM) { nruns = backtrack_u16_to(trace_buf, trace_off, 2, -2, lx_m2, remN, remM, g_runs, nruns); break; }
-      if (lx_0 >= remN && lx_0 >= remM)   { nruns = backtrack_u16_to(trace_buf, trace_off, 2,  0, lx_0,  remN, remM, g_runs, nruns); break; }
-      if (lx_p2 >= remN && ly_p2 >= remM) { nruns = backtrack_u16_to(trace_buf, trace_off, 2,  2, lx_p2, remN, remM, g_runs, nruns); break; }
+      if (lx_m2 >= remN && ly_m2 >= remM) { nruns = backtrack_u16_to(trace_buf, trace_off, 2, -2, lx_m2, remN, remM, runs, nruns); break; }
+      if (lx_0 >= remN && lx_0 >= remM)   { nruns = backtrack_u16_to(trace_buf, trace_off, 2,  0, lx_0,  remN, remM, runs, nruns); break; }
+      if (lx_p2 >= remN && ly_p2 >= remM) { nruns = backtrack_u16_to(trace_buf, trace_off, 2,  2, lx_p2, remN, remM, runs, nruns); break; }
 
       hitEdge = (lx_m2 >= remN || ly_m2 >= remM || lx_0 >= remN || lx_0 >= remM || lx_p2 >= remN || ly_p2 >= remM);
+      prev_max_x = lx_m2 > lx_0 ? lx_m2 : lx_0; if (lx_p2 > prev_max_x) prev_max_x = lx_p2;
+      prev_max_y = ly_m2 > lx_0 ? ly_m2 : lx_0; if (ly_p2 > prev_max_y) prev_max_y = ly_p2;
       if (!hitEdge && snk_0 > 0) {
         int32_t minDom = lx_p2 > ly_m2 ? lx_p2 : ly_m2;
         if (lxD > minDom) minDom = lxD;
         if (lyI > minDom) minDom = lyI;
         int32_t cLx = lx_0, remS = (int32_t)snk_0;
         while (remS > 1 && cLx - 1 > minDom &&
-               ((uint32_t)g_lastA1[g_B_id[y0 + cLx - 1]] > (uint32_t)(x0 + cLx) ||
-                (uint32_t)g_lastB1[g_A_id[x0 + cLx - 1]] > (uint32_t)(y0 + cLx))) { cLx--; remS--; }
+               ((uint32_t)g_lastA1[B_base[cLx - 1]] > (uint32_t)(x0 + cLx) ||
+                (uint32_t)g_lastB1[A_base[cLx - 1]] > (uint32_t)(y0 + cLx))) { cLx--; remS--; }
         if (cLx > minDom && check_sync_u16(g_A_id, g_B_id, g_lastA1, g_lastB1, x0, y0, cLx, cLx, 0, 2, trace_buf + 3, trace_buf + 1)) {
           if (from_del0) {
-            g_runs[nruns++] = (2u << 30) | 1u;
-            if (snkI > 0) g_runs[nruns++] = snkI;
-            g_runs[nruns++] = (1u << 30) | 1u;
+            runs[nruns++] = (2u << 30) | 1u;
+            if (snkI > 0) runs[nruns++] = snkI;
+            runs[nruns++] = (1u << 30) | 1u;
           } else {
-            g_runs[nruns++] = (1u << 30) | 1u;
-            if (snkD > 0) g_runs[nruns++] = snkD;
-            g_runs[nruns++] = (2u << 30) | 1u;
+            runs[nruns++] = (1u << 30) | 1u;
+            if (snkD > 0) runs[nruns++] = snkD;
+            runs[nruns++] = (2u << 30) | 1u;
           }
-          g_runs[nruns++] = (uint32_t)remS;
+          runs[nruns++] = (uint32_t)remS;
           x0 += cLx; y0 += cLx;
           continue;
         }
@@ -1297,10 +1391,10 @@ static uint32_t solve_myers_avx2(uint32_t n, uint32_t m) {
         if (bestK != 0 && bestSnk > 0 && bestLx > 0 && bestLy > 0) {
           int32_t cLx = bestLx, cLy = bestLy, remS = bestSnk;
           while (remS > 1 && cLx > 1 && cLy > 1 &&
-                 ((uint32_t)g_lastA1[g_B_id[y0 + cLy - 1]] > (uint32_t)(x0 + cLx) ||
-                  (uint32_t)g_lastB1[g_A_id[x0 + cLx - 1]] > (uint32_t)(y0 + cLy))) { cLx--; cLy--; remS--; }
+                 ((uint32_t)g_lastA1[B_base[cLy - 1]] > (uint32_t)(x0 + cLx) ||
+                  (uint32_t)g_lastB1[A_base[cLx - 1]] > (uint32_t)(y0 + cLy))) { cLx--; cLy--; remS--; }
           if (check_sync_u16(g_A_id, g_B_id, g_lastA1, g_lastB1, x0, y0, cLx, cLy, bestK, 2, trace_buf + 3, trace_buf + 1)) {
-            nruns = backtrack_u16_to(trace_buf, trace_off, 2, bestK, cLx, remN, remM, g_runs, nruns);
+            nruns = backtrack_u16_to(trace_buf, trace_off, 2, bestK, cLx, remN, remM, runs, nruns);
             x0 += cLx; y0 += cLy;
             continue;
           }
@@ -1335,53 +1429,83 @@ static uint32_t solve_myers_avx2(uint32_t n, uint32_t m) {
       int32_t bestSum = -1, bestK = 0, bestLx = -1, bestLy = -1, bestSnk = 0;
       int finished = 0;
 
-      if (__builtin_expect(!hitEdge, 1)) {
+      // Zero-Overhead No-Edge Inner Loop: provably lx < remN && ly < remM for all non-snake states!
+      if (__builtin_expect(!hitEdge && prev_max_x + 1 < remN && prev_max_y + 1 < remM, 1)) {
+        int32_t cur_max_x = prev_max_x + 1, cur_max_y = prev_max_y + 1;
         {
-          int32_t lx0 = (int32_t)prev[0], ly0 = lx0 + d;
-          uint32_t av = (uint32_t)((remN - lx0) < (remM - ly0) ? (remN - lx0) : (remM - ly0));
-          uint32_t snk = snake_u16_avx2(g_A_id + x0 + lx0, g_B_id + y0 + ly0, av);
-          int32_t lx = lx0 + (int32_t)snk, ly = ly0 + (int32_t)snk;
+          int32_t lx = (int32_t)prev[0], ly = lx + d;
+          if (__builtin_expect(A_base[lx] == B_base[ly], 0)) {
+            uint32_t av = (uint32_t)((remN - lx) < (remM - ly) ? (remN - lx) : (remM - ly));
+            uint32_t snk = snake_u16_tail_avx2(A_base + lx, B_base + ly, av);
+            lx += (int32_t)snk; ly += (int32_t)snk;
+            if (lx > cur_max_x) cur_max_x = lx;
+            if (ly > cur_max_y) cur_max_y = ly;
+            if (__builtin_expect(lx >= remN || ly >= remM, 0)) {
+              hitEdge = 1;
+              if (lx >= remN && ly >= remM) {
+                if (__builtin_expect(nruns + (uint32_t)(2 * d + 8) >= runs_cap, 0)) runs = grow_runs_buf(runs, &runs_cap, nruns, (uint32_t)(2 * d + 64));
+                nruns = backtrack_u16_to(trace_buf, trace_off, d, -d, lx, remN, remM, runs, nruns);
+                x0 = (int32_t)xEnd; y0 = (int32_t)yEnd; finished = 1;
+              }
+            }
+            if (!finished) { bestSum = lx + ly; bestK = -d; bestLx = lx; bestLy = ly; bestSnk = (int32_t)snk; }
+          }
           cur[0] = (uint16_t)lx;
-          if (lx >= remN || ly >= remM) hitEdge = 1;
-          if (lx >= remN && ly >= remM) {
-            nruns = backtrack_u16_to(trace_buf, trace_off, d, -d, lx, remN, remM, g_runs, nruns);
-            x0 = (int32_t)xEnd; y0 = (int32_t)yEnd; finished = 1;
-          } else { bestSum = lx + ly; bestK = -d; bestLx = lx; bestLy = ly; bestSnk = (int32_t)snk; }
         }
-        for (int32_t idx = 1, k = -d + 2; !finished && idx < d; idx++, k += 2) {
-          int32_t byDel = (int32_t)prev[idx - 1] + 1;
-          int32_t byIns = (int32_t)prev[idx];
-          int32_t lx0 = (byDel >= byIns) ? byDel : byIns;
-          int32_t ly0 = lx0 - k;
-          uint32_t av = (uint32_t)((remN - lx0) < (remM - ly0) ? (remN - lx0) : (remM - ly0));
-          uint32_t snk = snake_u16_avx2(g_A_id + x0 + lx0, g_B_id + y0 + ly0, av);
-          int32_t lx = lx0 + (int32_t)snk, ly = ly0 + (int32_t)snk;
-          cur[idx] = (uint16_t)lx;
-          if (__builtin_expect(lx >= remN || ly >= remM, 0)) {
-            hitEdge = 1;
-            if (lx >= remN && ly >= remM) {
-              nruns = backtrack_u16_to(trace_buf, trace_off, d, k, lx, remN, remM, g_runs, nruns);
-              x0 = (int32_t)xEnd; y0 = (int32_t)yEnd; finished = 1; break;
+        if (__builtin_expect(!finished, 1)) {
+          for (int32_t idx = 1, k = -d + 2; idx < d; idx++, k += 2) {
+            int32_t byDel = (int32_t)prev[idx - 1] + 1;
+            int32_t byIns = (int32_t)prev[idx];
+            int32_t lx = (byDel >= byIns) ? byDel : byIns;
+            int32_t ly = lx - k;
+            if (__builtin_expect(A_base[lx] == B_base[ly], 0)) {
+              uint32_t av = (uint32_t)((remN - lx) < (remM - ly) ? (remN - lx) : (remM - ly));
+              uint32_t snk = snake_u16_tail_avx2(A_base + lx, B_base + ly, av);
+              lx += (int32_t)snk; ly += (int32_t)snk;
+              if (lx > cur_max_x) cur_max_x = lx;
+              if (ly > cur_max_y) cur_max_y = ly;
+              if (__builtin_expect(lx >= remN || ly >= remM, 0)) {
+                hitEdge = 1;
+                if (lx >= remN && ly >= remM) {
+                  cur[idx] = (uint16_t)lx;
+                  if (__builtin_expect(nruns + (uint32_t)(2 * d + 8) >= runs_cap, 0)) runs = grow_runs_buf(runs, &runs_cap, nruns, (uint32_t)(2 * d + 64));
+                  nruns = backtrack_u16_to(trace_buf, trace_off, d, k, lx, remN, remM, runs, nruns);
+                  x0 = (int32_t)xEnd; y0 = (int32_t)yEnd; finished = 1; break;
+                }
+              }
+              int32_t manh = lx + ly;
+              if (manh > bestSum) { bestSum = manh; bestK = k; bestLx = lx; bestLy = ly; bestSnk = (int32_t)snk; }
+            }
+            cur[idx] = (uint16_t)lx;
+          }
+        }
+        if (__builtin_expect(!finished, 1)) {
+          int32_t lx = (int32_t)prev[d - 1] + 1, ly = lx - d;
+          if (__builtin_expect(A_base[lx] == B_base[ly], 0)) {
+            uint32_t av = (uint32_t)((remN - lx) < (remM - ly) ? (remN - lx) : (remM - ly));
+            uint32_t snk = snake_u16_tail_avx2(A_base + lx, B_base + ly, av);
+            lx += (int32_t)snk; ly += (int32_t)snk;
+            if (lx > cur_max_x) cur_max_x = lx;
+            if (ly > cur_max_y) cur_max_y = ly;
+            if (__builtin_expect(lx >= remN || ly >= remM, 0)) {
+              hitEdge = 1;
+              if (lx >= remN && ly >= remM) {
+                cur[d] = (uint16_t)lx;
+                if (__builtin_expect(nruns + (uint32_t)(2 * d + 8) >= runs_cap, 0)) runs = grow_runs_buf(runs, &runs_cap, nruns, (uint32_t)(2 * d + 64));
+                nruns = backtrack_u16_to(trace_buf, trace_off, d, d, lx, remN, remM, runs, nruns);
+                x0 = (int32_t)xEnd; y0 = (int32_t)yEnd; finished = 1;
+              }
+            }
+            if (!finished && lx + ly > bestSum) {
+              bestSum = lx + ly; bestK = d; bestLx = lx; bestLy = ly; bestSnk = (int32_t)snk;
             }
           }
-          int32_t manh = lx + ly;
-          if (manh > bestSum) { bestSum = manh; bestK = k; bestLx = lx; bestLy = ly; bestSnk = (int32_t)snk; }
-        }
-        if (!finished) {
-          int32_t lx0 = (int32_t)prev[d - 1] + 1, ly0 = lx0 - d;
-          uint32_t av = (uint32_t)((remN - lx0) < (remM - ly0) ? (remN - lx0) : (remM - ly0));
-          uint32_t snk = snake_u16_avx2(g_A_id + x0 + lx0, g_B_id + y0 + ly0, av);
-          int32_t lx = lx0 + (int32_t)snk, ly = ly0 + (int32_t)snk;
           cur[d] = (uint16_t)lx;
-          if (lx >= remN || ly >= remM) hitEdge = 1;
-          if (lx >= remN && ly >= remM) {
-            nruns = backtrack_u16_to(trace_buf, trace_off, d, d, lx, remN, remM, g_runs, nruns);
-            x0 = (int32_t)xEnd; y0 = (int32_t)yEnd; finished = 1;
-          } else if (lx + ly > bestSum) {
-            bestSum = lx + ly; bestK = d; bestLx = lx; bestLy = ly; bestSnk = (int32_t)snk;
-          }
         }
+        prev_max_x = cur_max_x;
+        prev_max_y = cur_max_y;
       } else {
+        hitEdge = 1;
         for (int32_t idx = 0, k = -d; idx <= d; idx++, k += 2) {
           uint16_t r_raw = (idx > 0) ? prev[idx - 1] : 0xFFFFu;
           uint16_t a_raw = (idx < d) ? prev[idx]     : 0xFFFFu;
@@ -1392,11 +1516,12 @@ static uint32_t solve_myers_avx2(uint32_t n, uint32_t m) {
           int32_t byIns = canAdd ? (int32_t)a_raw : -1;
           int32_t lx0 = (byDel >= byIns) ? byDel : byIns, ly0 = lx0 - k;
           uint32_t av = (uint32_t)((remN - lx0) < (remM - ly0) ? (remN - lx0) : (remM - ly0));
-          uint32_t snk = snake_u16_avx2(g_A_id + x0 + lx0, g_B_id + y0 + ly0, av);
+          uint32_t snk = snake_u16_avx2(A_base + lx0, B_base + ly0, av);
           int32_t lx = lx0 + (int32_t)snk, ly = ly0 + (int32_t)snk;
           cur[idx] = (uint16_t)lx;
           if (lx >= remN && ly >= remM) {
-            nruns = backtrack_u16_to(trace_buf, trace_off, d, k, lx, remN, remM, g_runs, nruns);
+            if (__builtin_expect(nruns + (uint32_t)(2 * d + 8) >= runs_cap, 0)) runs = grow_runs_buf(runs, &runs_cap, nruns, (uint32_t)(2 * d + 64));
+            nruns = backtrack_u16_to(trace_buf, trace_off, d, k, lx, remN, remM, runs, nruns);
             x0 = (int32_t)xEnd; y0 = (int32_t)yEnd; finished = 1; break;
           }
         }
@@ -1406,10 +1531,11 @@ static uint32_t solve_myers_avx2(uint32_t n, uint32_t m) {
       if (!hitEdge && bestSnk > 0 && bestLx > 0 && bestLy > 0) {
         int32_t cLx = bestLx, cLy = bestLy, remS = bestSnk;
         while (remS > 1 && cLx > 1 && cLy > 1 &&
-               ((uint32_t)g_lastA1[g_B_id[y0 + cLy - 1]] > (uint32_t)(x0 + cLx) ||
-                (uint32_t)g_lastB1[g_A_id[x0 + cLx - 1]] > (uint32_t)(y0 + cLy))) { cLx--; cLy--; remS--; }
+               ((uint32_t)g_lastA1[B_base[cLy - 1]] > (uint32_t)(x0 + cLx) ||
+                (uint32_t)g_lastB1[A_base[cLx - 1]] > (uint32_t)(y0 + cLy))) { cLx--; cLy--; remS--; }
         if (check_sync_u16(g_A_id, g_B_id, g_lastA1, g_lastB1, x0, y0, cLx, cLy, bestK, d, cur, prev)) {
-          nruns = backtrack_u16_to(trace_buf, trace_off, d, bestK, cLx, remN, remM, g_runs, nruns);
+          if (__builtin_expect(nruns + (uint32_t)(2 * d + 8) >= runs_cap, 0)) runs = grow_runs_buf(runs, &runs_cap, nruns, (uint32_t)(2 * d + 64));
+          nruns = backtrack_u16_to(trace_buf, trace_off, d, bestK, cLx, remN, remM, runs, nruns);
           x0 += cLx; y0 += cLy;
           break;
         }
@@ -1418,7 +1544,10 @@ static uint32_t solve_myers_avx2(uint32_t n, uint32_t m) {
   }
   if (dyn_trace) sys_munmap(dyn_trace, dyn_trace_bytes);
   if (dyn_toff) sys_munmap(dyn_toff, dyn_toff_bytes);
-  if (suffix > 0) g_runs[nruns++] = suffix;
+  if (suffix > 0) {
+    if (__builtin_expect(nruns + 2u >= runs_cap, 0)) runs = grow_runs_buf(runs, &runs_cap, nruns, 16u);
+    runs[nruns++] = suffix;
+  }
   return nruns;
 }
 
@@ -1485,9 +1614,10 @@ static void emit_diff_avx2(
     const uint8_t *old_base, const uint8_t *old_safe_end, uint32_t n, int bareA,
     const uint8_t *new_base, const uint8_t *new_safe_end, uint32_t m, int bareB,
     uint32_t nruns, int case_idx, int is_last) {
+  const uint32_t *runs = g_dyn_runs ? g_dyn_runs : g_runs;
   uint32_t nch = 0, o = 0, p = 0, deleted = 0, inserted = 0;
   for (uint32_t idx = 0; idx < nruns; idx++) {
-    uint32_t r = g_runs[idx], kind = r >> 30, cnt = r & 0x3FFFFFFFu;
+    uint32_t r = runs[idx], kind = r >> 30, cnt = r & 0x3FFFFFFFu;
     if (kind == 0) { o += cnt; p += cnt; continue; }
     if (nch == 0 || g_changes[nch - 1].o + g_changes[nch - 1].dels != o ||
         g_changes[nch - 1].p + g_changes[nch - 1].ins != p) {
@@ -1496,6 +1626,10 @@ static void emit_diff_avx2(
     }
     if (kind == 1) { g_changes[nch - 1].dels += cnt; o += cnt; deleted += cnt; }
     else           { g_changes[nch - 1].ins  += cnt; p += cnt; inserted += cnt; }
+  }
+  if (__builtin_expect(g_dyn_runs != 0, 0)) {
+    sys_munmap(g_dyn_runs, g_dyn_runs_bytes);
+    g_dyn_runs = 0; g_dyn_runs_bytes = 0;
   }
 
   g_out_pos = 0;
@@ -1554,26 +1688,34 @@ static void emit_diff_avx2(
     uint32_t at = oldStart;
 
     if (__builtin_expect(!hunk_bareA && !hunk_bareB && (oldCnt + newCnt) <= 100u && dst + (oldCnt + newCnt) * 98u < hard_end, 1)) {
+      uint32_t ao = g_A_off[at];
       for (uint32_t ci = sIdx; ci < eIdx; ci++) {
         uint32_t co = g_changes[ci].o, cp = g_changes[ci].p;
         uint32_t cd = g_changes[ci].dels, cIns = g_changes[ci].ins;
         for (; at < co; at++) {
-          uint32_t ao = g_A_off[at], al = g_A_off[at + 1] - ao;
-          dst = emit_fast_bl96(dst, hard_end, '=', old_base + ao, al, old_safe_end);
+          uint32_t nao = g_A_off[at + 1];
+          dst = emit_fast_bl96(dst, hard_end, '=', old_base + ao, nao - ao, old_safe_end);
+          ao = nao;
         }
-        for (uint32_t i = 0; i < cd; i++) {
-          uint32_t idx = co + i, ao = g_A_off[idx], al = g_A_off[idx + 1] - ao;
-          dst = emit_fast_bl96(dst, hard_end, '-', old_base + ao, al, old_safe_end);
+        uint32_t dEnd = co + cd;
+        for (; at < dEnd; at++) {
+          uint32_t nao = g_A_off[at + 1];
+          dst = emit_fast_bl96(dst, hard_end, '-', old_base + ao, nao - ao, old_safe_end);
+          ao = nao;
         }
-        for (uint32_t i = 0; i < cIns; i++) {
-          uint32_t idx = cp + i, bo = g_B_off[idx], bl = g_B_off[idx + 1] - bo;
-          dst = emit_fast_bl96(dst, hard_end, '+', new_base + bo, bl, new_safe_end);
+        if (cIns > 0) {
+          uint32_t bo = g_B_off[cp];
+          for (uint32_t i = 0; i < cIns; i++) {
+            uint32_t nbo = g_B_off[cp + i + 1];
+            dst = emit_fast_bl96(dst, hard_end, '+', new_base + bo, nbo - bo, new_safe_end);
+            bo = nbo;
+          }
         }
-        at = co + cd;
       }
       for (; at < oldEnd; at++) {
-        uint32_t ao = g_A_off[at], al = g_A_off[at + 1] - ao;
-        dst = emit_fast_bl96(dst, hard_end, '=', old_base + ao, al, old_safe_end);
+        uint32_t nao = g_A_off[at + 1];
+        dst = emit_fast_bl96(dst, hard_end, '=', old_base + ao, nao - ao, old_safe_end);
+        ao = nao;
       }
     } else {
       for (uint32_t ci = sIdx; ci < eIdx; ci++) {
